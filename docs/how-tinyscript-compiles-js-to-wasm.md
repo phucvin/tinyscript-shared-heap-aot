@@ -825,7 +825,208 @@ Compiled WAT (`7,227 B` total — showing `fetchDouble`):
 
 ---
 
-## 6. Key Source Files Reference
+## 6. Runtime Intrinsics Reference (All 263 `$tinyscript.*` Functions)
+
+### Where They Live
+
+Every `$tinyscript.*` import in a compiled guest `.wasm` module is provided by `tinyscript-runtime-core.wasm` through four places in the codebase:
+
+1. **Master Intrinsic Registry (`ta_intrinsics[]`):** `vendor/tinyscript-0.1.0-src/generated/instructions.inc` — defines each intrinsic's name, WASM signature, and coercion hints.
+2. **WASM Export Wrapper Generator:** `vendor/tinyscript-0.1.0-src/tools/wasm-runtime/generate.c` → generates `build/wasm32/wasm-runtime-exports.inc` with `__attribute__((export_name("...")))` wrappers for all **263** guest-callable intrinsics (skipping ~94 privileged built-in-only intrinsics).
+3. **27 Direct Fast-Path Exports (marked ⚡ below):** `overlay/tools/wasm-runtime/runtime.c` (and `vendor/tinyscript-0.1.0-src/tools/wasm-runtime/runtime.c`) — hot intrinsics (`value_add`, `cell_read`, `shape_read`, `array_read`, etc.) implemented directly in C to bypass the interpreter's operand stack and dispatch loop, falling back to `ta_general_<name>` only on slow paths.
+4. **Core C Implementations:** Dispatched by `ta_call_intrinsic()` in `vendor/tinyscript-0.1.0-src/src/interpreter.c` and implemented across `vendor/tinyscript-0.1.0-src/src/` (`value.c`, `object.c`, `property.c`, `string.c`, `collection.c`, `bigint.c`, `promise.c`, `linked.c`, `regexp.c`, `realm.c`, `builtin-*.c`).
+
+*(Non-function imports: `tinyscript.memory` is the shared linear memory and `tinyscript.exception` is the `i64` WASM exception tag defined in `vendor/tinyscript-0.1.0-src/tools/wasm-runtime/throw.s`.)*
+
+---
+
+### 6.1 Closures, Cells & Function Calls (22)
+- `cell_new` ⚡ — Allocate a heap cell for a captured lexical variable (initialized to TDZ or a value).
+- `cell_init` ⚡ — First write to a lexical cell (clears Temporal Dead Zone).
+- `cell_read` ⚡ — Read a captured variable from its heap cell (throws `ReferenceError` if still TDZ).
+- `cell_write` ⚡ — Mutate an existing heap cell.
+- `closure_new` — Allocate a JS closure object bound to a `funcref` table slot and capture count.
+- `closure_capture` — Attach a captured cell handle to a newly created closure.
+- `closure_cell` ⚡ — Fetch the *i*-th captured cell handle from the active callee closure.
+- `dispatch_slot` ⚡ — Resolve a JS callable value to its `funcref` table slot (or native fallback).
+- `function_slot` — Extract the table slot index of a guest function.
+- `function_name` — Set the `.name` property of a dynamically named function.
+- `call_native` — Call a built-in native function (general 3-value form).
+- `call_native_pair` — Call a built-in native function with 2 arguments.
+- `call_unary` ⚡ — Fast-path unary call to a callable/native.
+- `call_native_frame/N` — Call a native/guest function with an *N*-lane counted frame.
+- `call_overflow` — Read overflow arguments beyond the fixed frame width (`> TA_SPREAD_WIDTH`).
+- `argument_length` — Get the length of an argument/spread list.
+- `bounded_argument_length` — Get argument list length clamped to a bound.
+- `arguments_from_array` — Create a JS `arguments` object from an array of passed arguments.
+- `builtin_function` — Look up a realm built-in function value by ID.
+- `builtin_override` — Check if a built-in method/prototype has been user-overridden.
+- `linked_function` — Create a closure referencing a dynamically compiled (`eval`/`new Function`/linked) module.
+- `linked_call_frame/N` — Dispatch an *N*-lane call into a linked/lazy-loaded AOT module.
+
+### 6.2 Dynamic Value Operations, Coercion & Numbers (24)
+- `value_number` ⚡ — Box an `f64` into a canonical NaN-boxed `i64`.
+- `value_truth` ⚡ — JS `ToBoolean(v)` → `i32` (`0` or `1`).
+- `value_equal` ⚡ — JS strict equality (`===`).
+- `value_loose_equal` — JS abstract equality (`==`).
+- `value_typeof` ⚡ — JS `typeof v` → string handle.
+- `value_default` ⚡ — Default value check (`v === undefined ? fallback : v`).
+- `value_add` ⚡ — JS `+` (number addition, string concatenation, BigInt addition).
+- `value_arithmetic` — Generic binary arithmetic (`-`, `*`, `/`, `%`, `**`, bitwise) by opcode.
+- `value_update` — JS `++` / `--` numeric/BigInt update.
+- `value_negate` — JS unary `-v`.
+- `value_bit_not` — JS unary `~v`.
+- `value_numeric_plus` — JS unary `+v` (`ToNumber`, throws on Symbol/BigInt).
+- `value_relational` ⚡ — JS `<`, `<=`, `>`, `>=` comparison.
+- `value_to_number` — JS `ToNumber(v)` → `f64`.
+- `value_to_bigint` — JS `ToBigInt(v)` → BigInt handle.
+- `value_to_string` — JS `ToString(v)` → string handle.
+- `value_number_predicate` — `Number.isFinite` / `isNaN` / `isInteger` / `isSafeInteger` checks.
+- `value_read_field` ⚡ — Fast-path named property read on any JS value (handling primitives/boxing).
+- `number_remainder` ⚡ — IEEE-754 floating-point `%` (`fmod`).
+- `number_power` — IEEE-754 `**` (`pow`).
+- `number_int32` — JS `ToInt32(f64)` → `i32`.
+- `number_case_index` — Dense `switch` lookup helper for numeric cases.
+- `number_prototype` — Return `Number.prototype`.
+- `math_original` — Check whether `Math.<fn>` is still the unmodified original intrinsic.
+
+### 6.3 Objects, Properties & Static Shapes (36)
+- `object_literal` — Allocate a new empty ordinary JS object (`{}`).
+- `object_literal_proto` — Set `__proto__` on an object literal being constructed.
+- `object_define` — Define an own data property on an object literal.
+- `object_define_named` — Define an own property with a dynamic/computed key (setting inferred function name).
+- `object_from_field` — Allocate an object initialized with a single field.
+- `object_root` — Return `Object.prototype`.
+- `object_prototype` — `Object.getPrototypeOf(v)`.
+- `object_set_prototype` — `Object.setPrototypeOf(o, proto)`.
+- `object_create` — `Object.create(proto, props)`.
+- `object_box` — `ToObject` / `new Number` / `new String` / `new Boolean` / `Object(bigint)`.
+- `object_has_own` — `Object.hasOwn(o, key)`.
+- `object_read_field` — Read a known field from an ordinary object handle.
+- `object_spread` — Copy own enumerable properties into an object literal (`{ ...src }`).
+- `object_keys` / `object_values` / `object_entries` — `Object.keys` / `values` / `entries`.
+- `object_names` / `object_symbols` — `Object.getOwnPropertyNames` / `getOwnPropertySymbols`.
+- `reflect_keys` — `Reflect.ownKeys(o)`.
+- `shape_literal/N` — Allocate an *N*-field object literal directly from a pre-compiled `tinyscript.layouts` shape.
+- `shape_read` ⚡ — Inline-cached O(1) property read using a compile-time predicted slot ordinal.
+- `shape_write` — Inline-cached property write using a predicted slot ordinal.
+- `property_read` — Generic `obj[key]` read (prototype chain, getters, proxies).
+- `property_write` ⚡ — Generic `obj[key] = val` write (setters, proxies, strict mode).
+- `property_has` — JS `key in obj`.
+- `property_delete` — JS `delete obj[key]`.
+- `property_name` — JS `ToPropertyKey(v)` (string or symbol).
+- `apply_descriptor` — `Object.defineProperty` / `Reflect.defineProperty` descriptor application.
+- `apply_staged_properties` — Commit staged properties during object literal / `Object.defineProperties` setup.
+- `assign_source` — `Object.assign` source copy helper.
+- `own_enumerable` — Test whether an own property is enumerable.
+- `collect_own_value` — Collect own enumerable keys/values/entries during traversal.
+- `require_object` — Throw `TypeError` if value is not an object (null/undefined/primitive guard).
+- `ordinary_instance` ⚡ — Check `obj instanceof Ctor` fast path.
+- `instance_method` ⚡ — Look up a method on an object/primitive prototype.
+- `static_original` — Check if a static built-in method (e.g. `Object.keys`) is unmodified.
+
+### 6.4 Classes, Constructors & Inheritance (15)
+- `construct_receiver` — Allocate `this` instance for `new Ctor(...)`.
+- `construct_result` — Finalize constructor return value (object return overrides `this`).
+- `construct_with_target` — Construct with explicit `new.target` (`Reflect.construct` / `super()`).
+- `construct_native_frame/N` — Invoke a native/guest constructor with an *N*-lane frame.
+- `construct_bound_frame/N` — Invoke a bound/super constructor with an *N*-lane frame.
+- `require_constructor` — Throw `TypeError` if callee is not constructible.
+- `constructor_original` — Check if a built-in constructor (`Array`, `Map`, etc.) is unmodified.
+- `class_extends` — Wire `class Sub extends Base` prototype & constructor chains.
+- `class_method` — Install an instance, static, getter, or setter method on a class/prototype.
+- `super_constructor` — Look up the superclass constructor for `super(...)`.
+- `bind_super` — Initialize `this` in a derived constructor after `super(...)` (throws if already initialized).
+- `derived_result` — Validate derived constructor return value (`this` vs returned object).
+- `field_register` — Register a class instance/static field initializer or private brand.
+- `field_define` — Define a class field on an instance (`DefineField`).
+- `private_name` — Allocate a unique private field/method/accessor/brand symbol for a class.
+
+### 6.5 Arrays (18)
+- `array_new` — Allocate an empty JS `Array`.
+- `array_single` — Allocate a 1-element `Array`.
+- `array_append` — Push an element onto an `Array` during literal/spread construction.
+- `array_hole` — Append an elided hole (`[1, , 3]`) to an `Array`.
+- `array_length` — Read `arr.length` as `f64`.
+- `array_set_length` — Set `arr.length = n`.
+- `array_read` ⚡ — Read `arr[index]` → NaN-boxed `i64`.
+- `array_write` ⚡ — Write `arr[index] = val`.
+- `array_has` — Check if index exists in `arr` (distinguishes holes from `undefined`).
+- `array_define_element` — Define an array element with `CreateDataProperty`.
+- `array_pop` — `arr.pop()`.
+- `array_unpack` — Unpack an array/iterable for destructuring or spread.
+- `array_is_array` — `Array.isArray(v)`.
+- `array_lookup_method` — Fast-path `Array.prototype` method lookup.
+- `array_number_span` — Extract a contiguous dense numeric span for fast array operations.
+- `array_concat_item` — Append an item/spreadable array during `Array.prototype.concat`.
+- `array_concat_finish` — Finalize `Array.prototype.concat` result.
+- `array_prototype` — Return `Array.prototype`.
+
+### 6.6 Strings & Template Literals (37)
+- `string_equal` ⚡ — Exact UTF-16 equality between two string handles.
+- `string_length` — UTF-16 code unit length (`str.length`).
+- `string_concat` — Concatenate two string handles.
+- `string_join_2` .. `string_join_8` — Fused *k*-way string/template-literal concatenation (7 intrinsics).
+- `string_part_default` / `string_part_text` — Coerce template literal / `+` parts to string.
+- `string_coerce` — Coerce value to string (throws on Symbol).
+- `string_to_number` — Parse string to `f64` (`ToNumber`).
+- `string_char_at` / `string_char_code_at` / `string_code_unit` — Indexed character & code-unit access.
+- `string_at` / `string_code_point_at` — `String.prototype.at` / `codePointAt`.
+- `string_iter_element` — Next Unicode code point for `for..of` over strings.
+- `string_slice` / `string_substring` — Substring extraction.
+- `string_index_of` / `string_last_index_of` — Substring search.
+- `string_includes` / `string_starts_with` / `string_ends_with` — Substring predicates.
+- `string_trim` / `string_trim_start` / `string_trim_end` — Whitespace trimming.
+- `string_repeat` / `string_pad_start` / `string_pad_end` — Repetition & padding.
+- `string_is_well_formed` / `string_to_well_formed` — Lone-surrogate checks & replacement.
+- `string_prototype` — Return `String.prototype`.
+
+### 6.7 BigInt (16)
+- `bigint_literal` — Parse a compiled BigInt literal into a heap BigInt handle.
+- `bigint_from_number` / `bigint_from_string` / `bigint_to_number` — Conversions to/from `number` and `string`.
+- `bigint_add` / `bigint_subtract` / `bigint_multiply` / `bigint_divide` / `bigint_remainder` / `bigint_power` / `bigint_negate` — Arbitrary-precision arithmetic.
+- `bigint_compare` / `bigint_nonzero` — Ordering comparison and truthiness check.
+- `bigint_as_int_n` / `bigint_as_uint_n` — `BigInt.asIntN` / `BigInt.asUintN`.
+- `bigint_prototype` — Return `BigInt.prototype`.
+
+### 6.8 Collections: `Set`, `Map`, `WeakMap`, `WeakSet`, `WeakRef` (36)
+- **Set (13):** `set_new`, `set_size`, `set_add`, `set_has`, `set_delete`, `set_clear`, `set_add_value`, `set_has_value`, `set_delete_value`, `set_from_set`, `set_from_string`, `set_from_array`, `set_consume`.
+- **Map (10):** `map_new`, `map_size`, `map_set`, `map_get`, `map_has`, `map_delete`, `map_clear`, `map_from_map`, `map_from_array`, `map_consume`.
+- **WeakMap (6):** `weak_map_new`, `weak_map_set`, `weak_map_get`, `weak_map_has`, `weak_map_delete`, `weak_map_consume`.
+- **WeakSet (5):** `weak_set_new`, `weak_set_add`, `weak_set_has`, `weak_set_delete`, `weak_set_consume`.
+- **WeakRef (2):** `weak_ref_new`, `weak_ref_deref`.
+
+### 6.9 Iterators, Generators, `async` / `await` & Promises (19)
+- `iter_make` / `iter_step` / `iter_next` / `iter_result_done` / `iter_result_value` / `iterator_fallback` — Built-in & protocol iteration (`for..of`, spread, destructuring).
+- `generator_start` / `generator_yield` / `generator_return` / `generator_delegate` / `generator_complete` — Generator lifecycle, `yield`, `yield*`, and completion.
+- `yield_number` / `yield_value` / `yield_guarded` / `yield_guarded_value` / `resume_kind` — Low-level frame parking/resumption and resume-mode inspection (`next` / `return` / `throw`).
+- `async_start` — Start an `async` function and allocate its returned `Promise`.
+- `promise_operation` — Internal Promise operations (resolve, reject, settle, drain job queue).
+- `run_interpreted/N` — Execute a suspending function's Backend A register bytecode (`tinyscript.bc`) on the parkable interpreter stack.
+
+### 6.10 Symbols, RegExp, Errors & JSON (18)
+- **Symbols (4):** `symbol_new` (`Symbol()`), `symbol_for` (`Symbol.for`), `symbol_key_for` (`Symbol.keyFor`), `symbol_description`.
+- **RegExp (4):** `regexp_new` ⚡, `regexp_descriptor` ⚡, `regexp_uncompiled` (dynamic `new RegExp`), `regexp_prototype`.
+- **Errors (3):** `error_new` (construct `Error`/`TypeError`/`RangeError`/etc.), `error_prototype`, `error_is_error` (`Error.isError`).
+- **JSON (7):** `json_parse`, `json_stringify`, `json_parse_library`, `json_stringify_library`, `json_parse_two`, `json_stringify_two`, `json_stringify_three`.
+
+### 6.11 Modules, Globals, Sessions, `eval` & Host I/O (22)
+- `global_object` / `global_declare` / `global_put` / `planned_global` — `globalThis` lookup and script global declarations.
+- `script_environment` / `initialize_lexical` — Top-level script lexical environment checks (`let`/`const`/`var`).
+- `module_initialized` ⚡ — Check a module binding's TDZ flag (throws `ReferenceError` if uninitialized).
+- `namespace_new` — Create an ES module namespace exotic object (`import * as ns`).
+- `read_intrinsic_binding` ⚡ — Read a realm-level intrinsic binding slot.
+- `session_read` / `session_write` — Read/write session variables (and direct-`eval` module bindings).
+- `compile_source` — Runtime compilation for `eval()` / `new Function()` (linked images).
+- `clock_now` / `random_next` — `Date.now()` / `performance.now()` and `Math.random()`.
+- `log_number` / `log_text` / `log_arguments` / `log_value` / `bigint_log` / `string_log` — `console.log` host output paths.
+- `host_request` / `host_request_async` / `host_notify` — `tinyscript:host` CBOR RPC calls (used in this repo for sync/async lazy module loading).
+
+*(Note: `type_error`, `proxy_target`, `proxy_handler`, `ordinary_operation`, and the ~90 `arr_*`/`coll_*`/`prom_*`/`web_*`/`sr_*` entries in `ta_intrinsics[]` are privileged built-in intrinsics used internally by TinyScript's precompiled JS built-ins, not directly imported by guest WASM modules.)*
+
+---
+
+## 7. Key Source Files Reference
 
 | Component | File |
 |---|---|

@@ -15,6 +15,8 @@
  *                                  (repeatable). If =<lib.ts> is given, exports are read from <lib.ts>
  *                                  (supporting `import * as ...`); otherwise imported names are
  *                                  extracted from <input.ts>.
+ *   --release, --strip             Strip optional AOT metadata (tinyscript.sources, positions,
+ *                                  bc-positions, and non-suspending tinyscript.bc entries).
  *   -o, --output <path>            Output .wasm path.
  *   --arity <n>                    Call arity (default 4).
  */
@@ -293,9 +295,120 @@ static void usage(const char *prog)
     fprintf(stderr,
             "Usage:\n"
             "  %s [--linked | --primary] [--literal-base <hex>] [--module-name <name>]\n"
-            "     [--external <name>[=<lib.ts>]]... [--arity <n>] <input.ts> -o <output.wasm>\n"
+            "     [--external <name>[=<lib.ts>]]... [--release|--strip] [--arity <n>] <input.ts> -o <output.wasm>\n"
             "  %s <input.ts> <output.wasm> [literal_base_hex]\n",
             prog, prog);
+}
+
+/* -- WASM release stripper (drops sources, positions, and non-suspending tinyscript.bc) ------- */
+
+static uint32_t rd_leb(const uint8_t *buf, size_t len, size_t *at)
+{
+    uint32_t v = 0, shift = 0;
+    while (*at < len) {
+        uint8_t b = buf[(*at)++];
+        v |= (uint32_t)(b & 127u) << shift;
+        if (!(b & 128u)) break;
+        shift += 7;
+    }
+    return v;
+}
+
+static void wr_leb(uint8_t *dst, size_t *at, uint32_t v)
+{
+    do {
+        uint8_t b = (uint8_t)(v & 127u);
+        v >>= 7;
+        if (v) b |= 128u;
+        dst[(*at)++] = b;
+    } while (v);
+}
+
+static size_t strip_wasm_release(const uint8_t *in, size_t in_len, uint8_t *out)
+{
+    if (in_len < 8) { memcpy(out, in, in_len); return in_len; }
+
+    /* Pass 1: count imported functions, detect accessor/getter imports, and collect tinyscript.interpreted. */
+    uint32_t import_funcs = 0;
+    uint32_t interp_funcs[256];
+    uint32_t interp_count = 0;
+    bool has_accessor = false;
+    size_t at = 8;
+    while (at < in_len) {
+        uint8_t id = in[at++];
+        uint32_t sz = rd_leb(in, in_len, &at);
+        size_t end = at + sz;
+        if (id == 2) {
+            uint32_t cnt = rd_leb(in, end, &at);
+            for (uint32_t i = 0; i < cnt && at < end; ++i) {
+                uint32_t ml = rd_leb(in, end, &at); at += ml;
+                uint32_t nl = rd_leb(in, end, &at);
+                const char *iname = (const char *)(in + at);
+                at += nl;
+                if (nl >= 8 && memcmp(iname, "accessor", 8) == 0) has_accessor = true;
+                if (nl >= 15 && memcmp(iname, "define_accessor", 15) == 0) has_accessor = true;
+                if (nl >= 13 && memcmp(iname, "property_init", 13) == 0) has_accessor = true;
+                uint8_t kind = in[at++];
+                if (kind == 0) { (void)rd_leb(in, end, &at); ++import_funcs; }
+                else if (kind == 2) {
+                    uint32_t flags = rd_leb(in, end, &at);
+                    (void)rd_leb(in, end, &at);
+                    if (flags & 1u) (void)rd_leb(in, end, &at);
+                } else if (kind == 4) {
+                    ++at; (void)rd_leb(in, end, &at);
+                }
+            }
+        } else if (id == 0) {
+            uint32_t nlen = rd_leb(in, end, &at);
+            const char *name = (const char *)(in + at);
+            at += nlen;
+            if (nlen == 22 && memcmp(name, "tinyscript.interpreted", 22) == 0 && at < end && in[at++] == 1) {
+                uint32_t slots = rd_leb(in, end, &at);
+                for (uint32_t i = 0; i < slots && at < end; ++i) {
+                    (void)rd_leb(in, end, &at);
+                    (void)rd_leb(in, end, &at);
+                }
+                uint32_t fcnt = rd_leb(in, end, &at);
+                for (uint32_t i = 0; i < fcnt && at < end; ++i) {
+                    uint32_t fi = rd_leb(in, end, &at);
+                    if (interp_count < 256) interp_funcs[interp_count++] = fi;
+                }
+            }
+        }
+        at = end;
+    }
+
+    /* Pass 2: copy sections, dropping sources/positions and filtering tinyscript.bc. */
+    memcpy(out, in, 8);
+    size_t out_at = 8;
+    at = 8;
+    while (at < in_len) {
+        size_t sec_start = at;
+        uint8_t id = in[at++];
+        uint32_t sz = rd_leb(in, in_len, &at);
+        size_t body_start = at;
+        size_t end = body_start + sz;
+        if (id == 0) {
+            uint32_t nlen = rd_leb(in, end, &at);
+            const char *name = (const char *)(in + at);
+            at += nlen;
+            if ((nlen == 18 && memcmp(name, "tinyscript.sources", 18) == 0) ||
+                (nlen == 20 && memcmp(name, "tinyscript.positions", 20) == 0) ||
+                (nlen == 23 && memcmp(name, "tinyscript.bc-positions", 23) == 0)) {
+                at = end;
+                continue;
+            }
+            if (nlen == 13 && memcmp(name, "tinyscript.bc", 13) == 0 && interp_count == 0 && !has_accessor) {
+                /* Module has no suspending (async/generator) or accessor functions: drop tinyscript.bc. */
+                at = end;
+                continue;
+            }
+        }
+        memcpy(out + out_at, in + sec_start, end - sec_start);
+        out_at += end - sec_start;
+        at = end;
+    }
+    return out_at;
 }
 
 int main(int argc, char **argv)
@@ -309,6 +422,7 @@ int main(int argc, char **argv)
     bool linked = false;
     bool linked_set = false;
     bool base_set = false;
+    bool release_strip = false;
     uint32_t arity = 4;
 
     const char *pos[3] = {0};
@@ -330,6 +444,8 @@ int main(int argc, char **argv)
             module_name = argv[++i];
         } else if (strcmp(argv[i], "--external") == 0 && i + 1 < argc) {
             if (ext_count < MAX_EXTERNALS) externals[ext_count++] = argv[++i];
+        } else if (strcmp(argv[i], "--release") == 0 || strcmp(argv[i], "--strip") == 0) {
+            release_strip = true;
         } else if (strcmp(argv[i], "--arity") == 0 && i + 1 < argc) {
             arity = (uint32_t)strtoul(argv[++i], NULL, 0);
         } else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) {
@@ -372,7 +488,7 @@ int main(int argc, char **argv)
     uint8_t *src = read_whole_file(in_path, &sz);
     if (!src) return 1;
 
-    /* If --module-name is set, append a live-getter registration footer onto globalThis.__modules. */
+    /* If --module-name is set, append a registration footer onto globalThis.__modules. */
     if (module_name) {
         name_list exps = {0};
         scan_exports((const char *)src, &exps);
@@ -384,7 +500,7 @@ int main(int argc, char **argv)
         char *w = (char *)combined + sz;
         w += sprintf(w, "\n;(() => {\n  const __g: any = globalThis;\n  if (!__g.__modules) __g.__modules = {};\n  __g.__modules[\"%s\"] = {\n", module_name);
         for (int i = 0; i < exps.count; ++i) {
-            w += sprintf(w, "    get %s() { return %s; },\n", exps.names[i], exps.names[i]);
+            w += sprintf(w, "    %s: %s,\n", exps.names[i], exps.names[i]);
         }
         w += sprintf(w, "  };\n})();\n");
         src = combined;
@@ -504,12 +620,24 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    const uint8_t *final_data = res.image.data;
+    size_t final_len = res.image.length;
+    uint8_t *stripped = NULL;
+    if (release_strip) {
+        stripped = malloc(res.image.length);
+        if (!stripped) return 1;
+        final_len = strip_wasm_release(res.image.data, res.image.length, stripped);
+        final_data = stripped;
+    }
+
     FILE *of = fopen(out_path, "wb");
     if (!of) { perror(out_path); return 1; }
-    fwrite(res.image.data, 1, res.image.length, of);
+    fwrite(final_data, 1, final_len, of);
     fclose(of);
-    printf("Compiled %s -> %s (%zu bytes, literal_base=0x%x, linked=%d%s%s)\n",
-           in_path, out_path, res.image.length, literal_base, linked ? 1 : 0,
+    printf("Compiled %s -> %s (%zu bytes%s, literal_base=0x%x, linked=%d%s%s)\n",
+           in_path, out_path, final_len, release_strip ? " stripped" : "",
+           literal_base, linked ? 1 : 0,
            module_name ? ", module=" : "", module_name ? module_name : "");
+    free(stripped);
     return 0;
 }

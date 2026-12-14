@@ -52,6 +52,11 @@ ZIG=/path/to/zig PREBUILT_RUNTIME_LIB=/path/to/libtinyscript-runtime.a make test
    - `lib01.wasm` (`--module-name lib01`), `app01.wasm` (`import { add, Counter, sharedLog, getCallCount } from "./lib01"`), and `app02.wasm` (`import * as lib01 from "./lib01"`) are compiled separately with `--external lib01`.
    - Verified both when preloading `lib01` first and when auto-loading `lib01` on demand from `app01`, with `app01` and `app02` sharing the exact same live `lib01` functions, classes (`instanceof`), and module state.
 
+## Benchmarks & Module Sizes
+
+- [docs/benchmarks.md](docs/benchmarks.md) — WASM module sizes (raw & gzipped), `fib(40)` vs. Node.js V8 results, cross-module call boundary overhead, and why typed TinyScript AOT WASM beats V8 on numeric compute.
+- [docs/wasm-size-anatomy.md](docs/wasm-size-anatomy.md) — Byte-level section breakdown of minimal (224–458 B) and realistic (14 KB) `--no-link` WASM modules, what each `tinyscript.*` custom section does, and size-reduction levers.
+
 ## Roadmap Status
 
 - [x] **Automatic `literal_base` relocation** at load time (removing manual per-module hex bases).

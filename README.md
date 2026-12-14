@@ -56,8 +56,9 @@ ZIG=/path/to/zig PREBUILT_RUNTIME_LIB=/path/to/libtinyscript-runtime.a make test
    - `lib02.wasm` (`--module-name lib02`) provides a push-pull hybrid signals library (`signal`, `computed`, `effect`, `batch`, `untracked`, `sharedSignal`) with `CLEAN`/`CHECK`/`DIRTY` state propagation, glitch-free diamond evaluation, early cutoff, and dynamic dependency pruning.
    - `app03.wasm` (named imports) and `app04.wasm` (namespace import) are compiled separately with `--external lib02`; mutations and batches in `app03` synchronously drive `app04`'s `computed` derivations and `effect` closures through `lib02` with zero serialization, verified under both preload and auto-load scenarios.
 
-## Benchmarks & Module Sizes
+## Documentation, Benchmarks & Module Sizes
 
+- [docs/how-tinyscript-compiles-js-to-wasm.md](docs/how-tinyscript-compiles-js-to-wasm.md) — End-to-end deep dive into TinyScript's JS/TS-to-WASM compilation pipeline (parsing, scope/shape resolution, typed IR, optimizations, dual WASM/register-BC emission, shadow-stack GC rooting, exceptions, and shared-heap linking).
 - [docs/benchmarks.md](docs/benchmarks.md) — WASM module sizes (raw & gzipped), `fib(40)` vs. Node.js V8 results, cross-module call boundary overhead, and why typed TinyScript AOT WASM beats V8 on numeric compute.
 - [docs/signals-benchmarks.md](docs/signals-benchmarks.md) — Push-pull hybrid signals (`lib02` / `app03` / `app04`) performance and memory benchmarks comparing TinyScript Shared-Heap AOT (in-module & cross-app) against Node.js V8.
 - [docs/wasm-size-anatomy.md](docs/wasm-size-anatomy.md) — Byte-level section breakdown of minimal (224–458 B) and realistic (14 KB) `--no-link` WASM modules, what each `tinyscript.*` custom section does, and size-reduction levers.

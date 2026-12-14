@@ -1,14 +1,18 @@
-.PHONY: build test clean distclean
+.PHONY: build test bench clean distclean
 
 NODE ?= node
+DEBUG ?= 0
 
 build:
-	bash scripts/build.sh
+	DEBUG=$(DEBUG) bash scripts/build.sh
 
 test: build
 	$(NODE) host/test_multi_aot.mjs build
 	$(NODE) host/test_full_matrix.mjs build
 	$(NODE) host/test_es_imports.mjs build
+
+bench: build
+	$(NODE) host/bench.mjs build 40 100000
 
 clean:
 	rm -rf build

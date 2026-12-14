@@ -79,7 +79,7 @@ For `export function add(a: number, b: number): number { return a + b; }` compil
    - `tinyscript.bc` (**32.8%**, 4,644 B) is only needed at runtime for suspending functions (`async` / generators via `run_interpreted/N`); synchronous AOT functions execute their WASM `code` section directly.
    - `tinyscript.sources` (**7.8%**, 1,102 B) is only needed for `Function.prototype.toString()`.
    - `tinyscript.positions` + `tinyscript.bc-positions` (**4.7%**, 666 B) are only needed for source-mapped stack traces.
-   - Implemented via `compile-linked --release` (or `RELEASE=1 bash scripts/build.sh`), which strips `tinyscript.sources`, `tinyscript.positions`, `tinyscript.bc-positions`, and drops `tinyscript.bc` whenever a module has no suspending (`async`/generator) or accessor functions.
+   - Enabled by default in `Makefile` and `scripts/build.sh` via `compile-linked --release` (pass `DEBUG=1 make build` / `DEBUG=1 bash scripts/build.sh` for unstripped debug builds), which strips `tinyscript.sources`, `tinyscript.positions`, `tinyscript.bc-positions`, and drops `tinyscript.bc` whenever a module has no suspending (`async`/generator) or accessor functions.
 
 ### Verified `--release` Size Reductions (all 3 test suites pass under `GC stress=0` & `stress=1`)
 

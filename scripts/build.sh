@@ -140,10 +140,10 @@ if [ ! -x "$BUILD/compile-linked" ]; then
     "$ROOT/tools/compile-linked.c" -Wl,--start-group "$HOST_OUT/libcompiler.a" "$PREBUILT_RUNTIME_LIB" -Wl,--end-group -o "$BUILD/compile-linked"
 fi
 
-# 5. Compile the demo & test --no-link AOT modules (all lazy modules use --linked with auto-relocation)
+# 5. Compile the demo & test --no-link AOT modules (release/stripped by default; pass DEBUG=1 for unstripped)
 mkdir -p "$BUILD/mods"
 EXTRA_FLAGS=()
-[ "${RELEASE:-0}" = "1" ] && EXTRA_FLAGS+=(--release)
+[ "${DEBUG:-0}" != "1" ] && EXTRA_FLAGS+=(--release)
 "$BUILD/compile-linked" --primary "${EXTRA_FLAGS[@]}" "$ROOT/mods/app.ts" -o "$BUILD/mods/app.wasm"
 "$BUILD/compile-linked" --primary "${EXTRA_FLAGS[@]}" "$ROOT/mods/guest_app.ts" -o "$BUILD/mods/guest_app.wasm"
 for mod in math_plugin formatter_plugin hardening_plugin dynamic_plugin async_plugin; do

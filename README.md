@@ -27,7 +27,8 @@ Instead of modifying TinyScript's WASM emitter (`src/emit.c`), this prototype re
 Requirements: `bash`, `curl`, `git` (or `patch`), `cc`, `node` (v22+). Zig 0.14.0 and `tinyscript-0.1.0-src.tar.gz` are downloaded automatically into `vendor/` if not provided via `ZIG` / `PREBUILT_RUNTIME_LIB`.
 
 ```bash
-make test
+make test          # release (stripped) build by default
+DEBUG=1 make test  # unstripped debug build (keeps sources, positions, full tinyscript.bc)
 ```
 
 If you already have Zig and `libtinyscript-runtime.a` locally:

@@ -52,6 +52,9 @@ ZIG=/path/to/zig PREBUILT_RUNTIME_LIB=/path/to/libtinyscript-runtime.a make test
 3. **Standard ES `import` across separately compiled modules (`host/test_es_imports.mjs`)**:
    - `lib01.wasm` (`--module-name lib01`), `app01.wasm` (`import { add, Counter, sharedLog, getCallCount } from "./lib01"`), and `app02.wasm` (`import * as lib01 from "./lib01"`) are compiled separately with `--external lib01`.
    - Verified both when preloading `lib01` first and when auto-loading `lib01` on demand from `app01`, with `app01` and `app02` sharing the exact same live `lib01` functions, classes (`instanceof`), and module state.
+4. **Shared-heap push-pull hybrid signals across two apps (`host/test_signals.mjs`)**:
+   - `lib02.wasm` (`--module-name lib02`) provides a push-pull hybrid signals library (`signal`, `computed`, `effect`, `batch`, `untracked`, `sharedSignal`) with `CLEAN`/`CHECK`/`DIRTY` state propagation, glitch-free diamond evaluation, early cutoff, and dynamic dependency pruning.
+   - `app03.wasm` (named imports) and `app04.wasm` (namespace import) are compiled separately with `--external lib02`; mutations and batches in `app03` synchronously drive `app04`'s `computed` derivations and `effect` closures through `lib02` with zero serialization, verified under both preload and auto-load scenarios.
 
 ## Benchmarks & Module Sizes
 

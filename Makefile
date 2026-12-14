@@ -10,6 +10,7 @@ test: build
 	$(NODE) host/test_multi_aot.mjs build
 	$(NODE) host/test_full_matrix.mjs build
 	$(NODE) host/test_es_imports.mjs build
+	$(NODE) host/test_signals.mjs build
 
 bench: build
 	$(NODE) host/bench.mjs build 40 100000

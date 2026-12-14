@@ -152,6 +152,9 @@ done
 "$BUILD/compile-linked" --linked "${EXTRA_FLAGS[@]}" --module-name lib01 "$ROOT/mods/lib01.ts" -o "$BUILD/mods/lib01.wasm"
 "$BUILD/compile-linked" --linked "${EXTRA_FLAGS[@]}" --external lib01 "$ROOT/mods/app01.ts" -o "$BUILD/mods/app01.wasm"
 "$BUILD/compile-linked" --linked "${EXTRA_FLAGS[@]}" --external lib01 "$ROOT/mods/app02.ts" -o "$BUILD/mods/app02.wasm"
+"$BUILD/compile-linked" --linked "${EXTRA_FLAGS[@]}" --module-name lib02 "$ROOT/mods/lib02.ts" -o "$BUILD/mods/lib02.wasm"
+"$BUILD/compile-linked" --linked "${EXTRA_FLAGS[@]}" --external lib02 "$ROOT/mods/app03.ts" -o "$BUILD/mods/app03.wasm"
+"$BUILD/compile-linked" --linked "${EXTRA_FLAGS[@]}" --external lib02 "$ROOT/mods/app04.ts" -o "$BUILD/mods/app04.wasm"
 
 echo "Build complete:"
 ls -lh "$BUILD/tinyscript-runtime-core.wasm" "$BUILD/compile-linked" "$BUILD/mods/"*.wasm

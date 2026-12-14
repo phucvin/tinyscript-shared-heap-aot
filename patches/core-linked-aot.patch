@@ -1,0 +1,104 @@
+--- a/src/runtime.h	2026-12-10 17:38:27.000000000 +0000
++++ b/src/runtime.h	2026-12-14 01:26:04.093000000 +0000
+@@ -263,6 +263,10 @@
+  * compile cache or a bundle this build does not make so; LIMIT without room. */
+ typedef struct { const ta_tinyscript_module *module; uint32_t base; } ta_linked_restored;
+ ta_tinyscript_status ta_linked_restore(ta_tinyscript_executor *state, const ta_linked_bundle *bundle, ta_linked_restored *restored);
++/* Register an AOT-compiled linked module into the session's shared realm at literal_base. */
++ta_tinyscript_status ta_linked_register_aot(ta_tinyscript_executor *state, ta_bytes image, uint32_t literal_base,
++                                            const ta_tinyscript_module **out_instance,
++                                            const ta_tinyscript_module **out_code);
+ /* A session with guest realms runs on an engine whose compile cache is open, as ta_guest_realm_open
+  * leaves it: OK once it is, INVALID for an engine without one, LIMIT without room. */
+ ta_tinyscript_status ta_linked_ready(ta_tinyscript_executor *state);
+@@ -502,6 +506,7 @@
+      * on the value stack's top, or it failed as an intrinsic does (pending_error, or a status other
+      * than YIELD). A construct or a Proxy trap's call never asks. */
+     bool (*external_call)(ta_tinyscript_executor *state, uint32_t function);
++    bool (*external_linked_call)(ta_tinyscript_executor *state, const ta_tinyscript_module *instance_module, uint32_t function);
+     /* A host's drain takes no further promise job once the heap's used bytes reach this, and ends
+      * with the jobs queued, so that the host collects before the next (0: no limit). Set after a
+      * realm opens; the wasm-host runtime's, which collects between its calls and at an intrinsic's
+--- a/src/linked.c	2026-12-10 17:38:27.000000000 +0000
++++ b/src/linked.c	2026-12-14 01:26:04.183000000 +0000
+@@ -539,6 +539,14 @@
+     values[base + 2 + width] = new_target;
+     values[base + 3 + width] = (ta_binary64){.number = count};
+     state->hot.value_count = base + width + 4u;
++    if (__builtin_expect(state->external_linked_call != NULL, 0) && !site->construct && instance &&
++        state->external_linked_call(state, &instance->module, (uint32_t)(fn - code->functions))) {
++        if (state->hot.pending_error || state->hot.status != TA_TINYSCRIPT_YIELD) return false;
++        if (state->hot.value_count <= base) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
++        ta_binary64 result = state->hot.values[state->hot.value_count - 1];
++        state->hot.value_count = base;
++        return ta_push_slot(state, result) && (!site->truth_result || ta_boolean_result(state));
++    }
+     ta_frame *bridge = ta_push_bridge(state, base, callee);
+     if (!bridge) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+     bridge->truth_result = site->truth_result;
+@@ -1934,6 +1942,65 @@
+     return ta_linked_open(state) ? TA_TINYSCRIPT_OK : TA_TINYSCRIPT_LIMIT;
+ }
+ 
++ta_tinyscript_status ta_linked_register_aot(ta_tinyscript_executor *state, ta_bytes image_bytes, uint32_t literal_base,
++                                            const ta_tinyscript_module **out_instance,
++                                            const ta_tinyscript_module **out_code)
++{
++    ta_tinyscript_status status = ta_linked_ready(state);
++    if (status != TA_TINYSCRIPT_OK) return status;
++    ta_linked_cache *cache = state->linked;
++    size_t header = (sizeof(ta_linked_entry) + 7u) & ~(size_t)7u;
++    size_t prefix = header + ((image_bytes.length + 7u) & ~(size_t)7u);
++    ta_linked_entry *entry = NULL;
++    for (size_t estimate = (image_bytes.length * 16u + 16384u + 7u) & ~(size_t)7u;
++         estimate <= TA_LINKED_BUNDLE_WORKSPACE; estimate *= 4) {
++        size_t total = prefix + estimate + ta_linked_decoding_room(image_bytes) + TA_LINKED_PREPARE_SLACK;
++        ta_linked_trim(state, total);
++        entry = ta_linked_reserve_range(state) ? ta_linked_allocate(state, total) : NULL;
++        if (!entry) return TA_TINYSCRIPT_LIMIT;
++        uint8_t *place = (uint8_t *)entry + header;
++        ta_bytes image = ta_carve(&place, image_bytes.length);
++        ta_copy((uint8_t *)image.data, image_bytes.data, image.length);
++        ta_prepare_call call = {.request = &(ta_tinyscript_prepare_request){.image = image,
++            .workspace = {place, total - (size_t)(place - (uint8_t *)entry), 0}},
++            .result = &(ta_tinyscript_prepare_result){0}, .linked = true};
++        status = ta_prepare_module(&call);
++        if (status != TA_TINYSCRIPT_OK) {
++            ta_linked_release(state, entry, total);
++            entry = NULL;
++            if (status == TA_TINYSCRIPT_LIMIT) continue;
++            return TA_TINYSCRIPT_INVALID;
++        }
++        ta_tinyscript_module *prepared = call.result->module;
++        if (!ta_linked_range_free(cache, literal_base, (uint32_t)prepared->data.length)) {
++            ta_linked_release(state, entry, total);
++            return TA_TINYSCRIPT_INVALID;
++        }
++        ta_link_imports(prepared);
++        *entry = (ta_linked_entry){.next = cache->entries, .bytes = total, .key = {0}, .image = image, .module = prepared,
++            .main = ta_find_export(prepared, ta_text("main")), .literal_base = literal_base,
++            .first_line_shift = 0, .serial = ++cache->serial};
++        uint32_t at = cache->range_count;
++        while (at && cache->ranges[at - 1].base > literal_base) {
++            cache->ranges[at] = cache->ranges[at - 1];
++            --at;
++        }
++        cache->ranges[at] = (ta_heap_literal_range){literal_base, (uint32_t)prepared->data.length, false};
++        ++cache->range_count;
++        uint32_t end = literal_base + (((uint32_t)prepared->data.length + 7u) & ~7u) + (prepared->data.length ? 0u : 8u);
++        if (cache->next_base < end) cache->next_base = end;
++        cache->entries = entry;
++        cache->bytes += total;
++        break;
++    }
++    if (!entry) return TA_TINYSCRIPT_LIMIT;
++    ta_linked_instance *instance = ta_linked_instance_for(state, entry);
++    if (!instance) return TA_TINYSCRIPT_LIMIT;
++    if (out_instance) *out_instance = &instance->module;
++    if (out_code) *out_code = entry->module;
++    return TA_TINYSCRIPT_OK;
++}
++
+ ta_linked_mark ta_linked_reload_begin(ta_tinyscript_executor *state)
+ {
+     ta_linked_cache *cache = state->linked;

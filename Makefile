@@ -8,6 +8,7 @@ build:
 test: build
 	$(NODE) host/test_multi_aot.mjs build
 	$(NODE) host/test_full_matrix.mjs build
+	$(NODE) host/test_es_imports.mjs build
 
 clean:
 	rm -rf build

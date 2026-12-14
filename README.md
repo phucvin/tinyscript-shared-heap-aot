@@ -17,7 +17,8 @@ Instead of modifying TinyScript's WASM emitter (`src/emit.c`), this prototype re
   - Switches `ta_host.active` and `state->module` automatically across re-entrant cross-module calls and exceptions (`ta_host_external_linked_call`).
   - Roots **all** loaded modules' globals, shadow stacks, and host pins during GC (`ta_host_push_globals` / `ta_host_poll_collect`).
 - **`tools/compile-linked.c`**:
-  - Host compiler CLI supporting `--primary`, `--linked` (default base `0x60000000`, auto-relocated at load time), `--literal-base <hex>`, `--arity <n>`, and `-o <output.wasm>`.
+  - Host compiler CLI supporting `--primary`, `--linked` (default base `0x60000000`, auto-relocated at load time), `--literal-base <hex>`, `--module-name <name>`, `--external <name>`, `--arity <n>`, and `-o <output.wasm>`.
+  - Enables standard ES imports (`import { ... } from "./lib01"` and `import * as lib01 from "./lib01"`) across separately compiled `.wasm` modules sharing one live library instance.
 - **`host/shared-realm-host.mjs`, `host/test_multi_aot.mjs`, `host/test_full_matrix.mjs`**:
   - Reusable Node.js/browser `SharedRealmHost` with automatic `literal_base` relocation, `unloadModule()`, `pin()`/`unpin()`, and a built-in `tinyscript:host` CBOR service router handling both synchronous `request("module.load", [name])` and asynchronous `requestAsync("module.load", [name])`.
 
@@ -47,6 +48,9 @@ ZIG=/path/to/zig PREBUILT_RUNTIME_LIB=/path/to/libtinyscript-runtime.a make test
    - **Cross-module `async/await` & Promises** (verifying relocated `tinyscript.bc` constant pools and `ta_wasm_host_drain`).
    - **Guest-initiated lazy loading via `tinyscript:host`** — both synchronous `request("module.load", ["dynamic_plugin"])` and asynchronous `await requestAsync("module.load", ["async_plugin"])`.
    - **Module unloading & slot/range reuse** — safe unloading while a string literal from the unloaded module is still referenced on the heap, followed by full slot & `literal_base` reclamation and 20 sequential load/unload cycles (>16 slots) with zero leaks.
+3. **Standard ES `import` across separately compiled modules (`host/test_es_imports.mjs`)**:
+   - `lib01.wasm` (`--module-name lib01`), `app01.wasm` (`import { add, Counter, sharedLog, getCallCount } from "./lib01"`), and `app02.wasm` (`import * as lib01 from "./lib01"`) are compiled separately with `--external lib01`.
+   - Verified both when preloading `lib01` first and when auto-loading `lib01` on demand from `app01`, with `app01` and `app02` sharing the exact same live `lib01` functions, classes (`instanceof`), and module state.
 
 ## Roadmap Status
 

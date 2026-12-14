@@ -147,6 +147,9 @@ mkdir -p "$BUILD/mods"
 for mod in math_plugin formatter_plugin hardening_plugin dynamic_plugin async_plugin; do
   "$BUILD/compile-linked" --linked "$ROOT/mods/${mod}.ts" -o "$BUILD/mods/${mod}.wasm"
 done
+"$BUILD/compile-linked" --linked --module-name lib01 "$ROOT/mods/lib01.ts" -o "$BUILD/mods/lib01.wasm"
+"$BUILD/compile-linked" --linked --external lib01 "$ROOT/mods/app01.ts" -o "$BUILD/mods/app01.wasm"
+"$BUILD/compile-linked" --linked --external lib01 "$ROOT/mods/app02.ts" -o "$BUILD/mods/app02.wasm"
 
 echo "Build complete:"
 ls -lh "$BUILD/tinyscript-runtime-core.wasm" "$BUILD/compile-linked" "$BUILD/mods/"*.wasm

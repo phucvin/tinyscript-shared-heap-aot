@@ -6,25 +6,27 @@ Prototype demonstrating **lazy-loaded, separately compiled `--no-link` AOT WebAs
 
 Instead of modifying TinyScript's WASM emitter (`src/emit.c`), this prototype reuses TinyScript's existing `linked` image subsystem (`src/linked.c`, `TA_LINKED_BASE = 0x60000000..0x7F000000`, `ta_linked_closure_new`, `ta_linked_call`):
 
-- **`patches/core-linked-aot.patch`** (~72 lines against `tinyscript-0.1.0-src`):
-  - Adds `ta_linked_register_aot()` to register a precompiled linked image into `state->linked` at its `literal_base` and attach a `ta_linked_instance` to the shared primary realm (`guest_realm = 0`).
-  - Adds an `external_linked_call` AOT dispatch hook in `ta_linked_call()` so invoking a closure created in a lazily loaded module runs directly in that module's AOT WASM `tinyscript.call`.
+- **`patches/core-linked-aot.patch`** (against `tinyscript-0.1.0-src`):
+  - **`ta_linked_alloc_base()`** allocates free 8-byte-aligned literal ranges in `[0x60000000, 0x7F000000)`, reusing gaps left by unloaded modules.
+  - **`ta_wasm_relocate_literals()`** (`src/wasm.c`) performs zero-overhead **in-place literal relocation** across WASM `global` initializers, `code` bodies (`i32.const` and `TA_STRING`-tagged `i64.const`), `tinyscript.layouts`, and `tinyscript.bc` (async/generator register bytecode) — leveraging the constant LEB128 byte width of `[0x60000000, 0x7F000000)`.
+  - **`ta_linked_register_aot()` / `ta_linked_unpin_aot()` / `ta_linked_reclaim_aot()`** register, GC-pin, and cleanly reclaim precompiled AOT linked modules in the shared primary realm (`guest_realm = 0`).
+  - **`external_linked_call` AOT dispatch hook** in `ta_linked_call()` dispatches both regular calls and **`new` constructor calls** (`site->construct`, keeping `receiver` GC-rooted) directly into the target module's AOT WASM `tinyscript.call`.
 - **`overlay/tools/wasm-runtime/runtime.c`**:
-  - Replaces `ta_host`'s single-module state with a 16-slot `ta_host_module` table (`ta_wasm_host_load_module`, `ta_wasm_host_call_slot_for`, `ta_wasm_host_bind_module`, `ta_wasm_host_enter_module`).
-  - Switches `ta_host.active` and `state->module` automatically across cross-module closure calls (`ta_host_external_linked_call`).
-  - Roots **all** loaded modules' globals and shadow stacks during GC (`ta_host_push_globals` / `ta_host_poll_collect`).
+  - Replaces `ta_host`'s single-module state with a 16-slot reusable `ta_host_module` table (`ta_wasm_host_load_module`, `ta_wasm_host_unload_module`, `ta_wasm_host_module_base`, `ta_wasm_host_call_slot_for`, `ta_wasm_host_bind_module`, `ta_wasm_host_enter_module`, `ta_wasm_host_begin_nested`/`end_nested`, `ta_wasm_host_gc`).
+  - Adds a 64-slot host GC root pin table (`ta_wasm_host_pin` / `ta_wasm_host_unpin`) so host-held JS handles stay rooted across moving GC cycles.
+  - Switches `ta_host.active` and `state->module` automatically across re-entrant cross-module calls and exceptions (`ta_host_external_linked_call`).
+  - Roots **all** loaded modules' globals, shadow stacks, and host pins during GC (`ta_host_push_globals` / `ta_host_poll_collect`).
 - **`tools/compile-linked.c`**:
-  - Minimal host compiler wrapper invoking `ta_compile_resolved()` with `.target = TA_TINYSCRIPT_TARGET_WASM`, `.linked = true`, and a per-module `.literal_base`.
-- **`host/shared-realm-host.mjs` & `host/test_multi_aot.mjs`**:
-  - Reusable Node.js/browser `SharedRealmHost` and a 3-module shared-heap test (`mods/app.ts`, `mods/math_plugin.ts`, `mods/formatter_plugin.ts`) verified under both normal execution and `ta_wasm_host_stress(1)` (moving GC on every intrinsic call).
+  - Host compiler CLI supporting `--primary`, `--linked` (default base `0x60000000`, auto-relocated at load time), `--literal-base <hex>`, `--arity <n>`, and `-o <output.wasm>`.
+- **`host/shared-realm-host.mjs`, `host/test_multi_aot.mjs`, `host/test_full_matrix.mjs`**:
+  - Reusable Node.js/browser `SharedRealmHost` with automatic `literal_base` relocation, `unloadModule()`, `pin()`/`unpin()`, and a built-in `tinyscript:host` CBOR service router handling both synchronous `request("module.load", [name])` and asynchronous `requestAsync("module.load", [name])`.
 
 ## Quickstart
 
 Requirements: `bash`, `curl`, `git` (or `patch`), `cc`, `node` (v22+). Zig 0.14.0 and `tinyscript-0.1.0-src.tar.gz` are downloaded automatically into `vendor/` if not provided via `ZIG` / `PREBUILT_RUNTIME_LIB`.
 
 ```bash
-bash scripts/build.sh && node host/test_multi_aot.mjs build
-# or: make test
+make test
 ```
 
 If you already have Zig and `libtinyscript-runtime.a` locally:
@@ -33,17 +35,23 @@ If you already have Zig and `libtinyscript-runtime.a` locally:
 ZIG=/path/to/zig PREBUILT_RUNTIME_LIB=/path/to/libtinyscript-runtime.a make test
 ```
 
-## Verified Behavior
+## Verified Behavior (both `GC stress=0` and `GC stress=1`)
 
-1. **Module 0 (`app.wasm`, ~8.9 KB)** creates `{ tag: "from-app", items: [1, 2, 3], total: 0 }` on the shared heap.
-2. **Module 1 (`math_plugin.wasm`, ~9.0 KB)** is lazily loaded on demand (~7 ms) into the **same live runtime instance & heap**, mutates `state.items.push(4)` in place (zero serialization), attaches `"enriched-by-math-plugin"`, and returns an AOT JS closure.
-3. **Module 0** runs `state.items.map(mod1Closure)` — native `Array.prototype.map` calls directly back into Module 1's AOT WASM closure (`sum = 120`, `callCount = 4`).
-4. **Module 2 (`formatter_plugin.wasm`, ~7.5 KB)** is lazily loaded on demand (~6 ms) into the same heap, invokes Module 1's AOT closure directly (`fn(100) === 1005`), and combines string literals from all 3 modules onto `state.formatted`.
-5. **Module 0** runs `JSON.stringify(state)` and sees all mutations and strings from all 3 modules — passing both `GC stress=0` and `GC stress=1`.
+1. **Multi-module shared heap (`host/test_multi_aot.mjs`)**:
+   - Independently compiled `--linked` modules (`math_plugin.wasm`, `formatter_plugin.wasm`, both compiled at `0x60000000`) are auto-relocated at load time (`0x60000000`, `0x600001a0`), mutate shared objects in place (zero serialization), and execute cross-module closures via `Array.prototype.map` and direct calls.
+2. **Hardening & lifecycle matrix (`host/test_full_matrix.mjs`)**:
+   - **Automatic `literal_base` relocation** across 3+ independently compiled `--linked` modules.
+   - **Re-entrant cross-module calls** (`Mod 0 → Mod 3 → Mod 0 callback → Mod 1 closure`).
+   - **Cross-module constructors & `instanceof`** (`new Counter(...)` and custom-return constructors).
+   - **Cross-module exceptions** (`throw` inside a lazy module caught by `try/catch` in another module, with clean recovery).
+   - **Cross-module `async/await` & Promises** (verifying relocated `tinyscript.bc` constant pools and `ta_wasm_host_drain`).
+   - **Guest-initiated lazy loading via `tinyscript:host`** — both synchronous `request("module.load", ["dynamic_plugin"])` and asynchronous `await requestAsync("module.load", ["async_plugin"])`.
+   - **Module unloading & slot/range reuse** — safe unloading while a string literal from the unloaded module is still referenced on the heap, followed by full slot & `literal_base` reclamation and 20 sequential load/unload cycles (>16 slots) with zero leaks.
 
-## Roadmap / Next Steps
+## Roadmap Status
 
-- [ ] **Automatic `literal_base` relocation** at load time (removing manual per-module hex bases).
-- [ ] **Module unloading (`ta_wasm_host_unload_module`)** to reclaim slot metadata/globals/shadow stack when unreferenced.
-- [ ] **Guest-initiated lazy `import()`** via `tinyscript:host` (`request("module.load", [name])`).
-- [ ] **CLI flags** (`tinyscript build --target wasm --no-link --linked --literal-base ...`).
+- [x] **Automatic `literal_base` relocation** at load time (removing manual per-module hex bases).
+- [x] **Cross-module hardening** (re-entrancy, exceptions, constructors, `async/await`, host GC root pinning).
+- [x] **Guest-initiated lazy loading** via `tinyscript:host` (`request("module.load", [name])` & `requestAsync("module.load", [name])`).
+- [x] **Module unloading (`ta_wasm_host_unload_module`)** reclaiming slot metadata, globals, shadow stack, and `literal_base` ranges.
+- [x] **CLI flags** (`compile-linked --primary | --linked [--literal-base <hex>] <input.ts> -o <output.wasm>`).

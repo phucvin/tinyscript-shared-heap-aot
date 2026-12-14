@@ -120,17 +120,23 @@ enum {
     TA_HOST_SHADOW_BYTES = 16 * 1024 * 1024,
     TA_HOST_SECONDARY_SHADOW_BYTES = 1 * 1024 * 1024,
     TA_HOST_MAX_MODULES = 16,
+    TA_HOST_MAX_PINS = 64,
 };
 
 typedef struct {
+    bool loaded;
+    uint32_t literal_base;
     const ta_tinyscript_program *code;
     const ta_tinyscript_module *runtime_mod;
     uint8_t *image;
+    size_t image_bytes;
     ta_binary64 *globals;
+    size_t globals_bytes;
     uint16_t slots[TA_ALL_INTRINSICS];
     uint16_t literals[TA_LITERAL_FIELDS + 2];
     uint32_t (*call)(uint32_t slot, uint64_t *window);
     uint32_t *function_slots;
+    size_t function_slots_bytes;
     uint32_t shadow_global;
     uint8_t *shadow_base;
     size_t shadow_bytes;
@@ -142,6 +148,14 @@ static struct {
     ta_host_module modules[TA_HOST_MAX_MODULES];
     uint32_t module_count;
     uint32_t active;
+    ta_binary64 pins[TA_HOST_MAX_PINS];
+    bool pin_used[TA_HOST_MAX_PINS];
+    struct {
+        uint32_t home, base, stack, active;
+        const ta_tinyscript_program *module;
+        uint32_t status;
+    } nested[8];
+    uint32_t nested_depth;
     uint32_t status; /* Why the last trap stopped the run (ta_wasm_host_status). */
     ta_bytes reason; /* An unsupported operation's reason, UTF-8 (ta_wasm_host_reason). */
     /* The host frame of the innermost call from the engine: its depth on the frame stack, and the
@@ -173,6 +187,11 @@ static _Noreturn void ta_host_trap(uint32_t status);
 __attribute__((export_name("ta_wasm_host_allocate"))) void *ta_wasm_host_allocate(uint32_t size)
 {
     return ta_host_allocate(NULL, size, 8);
+}
+
+__attribute__((export_name("ta_wasm_host_free"))) void ta_wasm_host_free(void *ptr, uint32_t size)
+{
+    ta_host_release(NULL, ptr, size);
 }
 
 __attribute__((export_name("ta_wasm_host_status"))) uint32_t ta_wasm_host_status(void)
@@ -272,6 +291,7 @@ __attribute__((export_name("ta_wasm_host_open"))) uint32_t ta_wasm_host_open(con
     ta_tinyscript_buffer image;
     ta_tinyscript_status status;
     uint8_t *image_buf = NULL;
+    size_t image_cap = 0;
     for (size_t size = (size_t)length + 4096;; size *= 2) {
         image_buf = ta_host_allocate(NULL, size, 8);
         uint8_t *scratch = ta_host_allocate(NULL, size, 8);
@@ -280,6 +300,7 @@ __attribute__((export_name("ta_wasm_host_open"))) uint32_t ta_wasm_host_open(con
         ta_tinyscript_runtime_image_request conversion = {{module, length}, {scratch, size, 0}, 0};
         status = ta_tinyscript_runtime_image(&conversion, &image);
         ta_host_release(NULL, scratch, size);
+        image_cap = size;
         if (status != TA_TINYSCRIPT_LIMIT || size > (size_t)length * 64) break;
         ta_host_release(NULL, image_buf, size);
     }
@@ -302,9 +323,13 @@ __attribute__((export_name("ta_wasm_host_open"))) uint32_t ta_wasm_host_open(con
     ta_host.module_count = 1;
     ta_host.active = 0;
     ta_host_module *m0 = &ta_host.modules[0];
+    memset(m0, 0, sizeof *m0);
+    m0->loaded = true;
+    m0->literal_base = 0;
     m0->code = prog;
     m0->runtime_mod = prog;
     m0->image = image_buf;
+    m0->image_bytes = image_cap;
     m0->globals = ta_host.executor->globals;
     ta_host_fill_slots(m0, prog);
     m0->shadow_global = ta_host_shadow_global((ta_bytes){module, length});
@@ -318,16 +343,34 @@ __attribute__((export_name("ta_wasm_host_open"))) uint32_t ta_wasm_host_open(con
     return TA_TINYSCRIPT_OK;
 }
 
-/* Lazily load an additional --no-link AOT WASM module (compiled with linked=true at literal_base)
- * into the existing shared realm/heap. Returns mod_id (1..15) on success, or negative status. */
+/* Lazily load an additional --no-link AOT WASM module (compiled with linked=true)
+ * into the existing shared realm/heap. When literal_base == 0, automatically allocates
+ * a free base in [TA_LINKED_BASE, TA_LINKED_RANGE_END) and relocates `module` in place
+ * from TA_LINKED_BASE before preparing and registering. Returns mod_id (1..15) or negative status. */
 __attribute__((export_name("ta_wasm_host_load_module"))) int32_t ta_wasm_host_load_module(
-    const uint8_t *module, uint32_t length, uint32_t literal_base)
+    uint8_t *module, uint32_t length, uint32_t literal_base)
 {
-    if (!ta_host.executor || ta_host.module_count == 0 || ta_host.module_count >= TA_HOST_MAX_MODULES)
+    if (!ta_host.executor || !ta_host.modules[0].loaded)
         return -(int32_t)TA_TINYSCRIPT_LIMIT;
+    uint32_t mod_id = 0;
+    for (uint32_t id = 1; id < TA_HOST_MAX_MODULES; ++id) {
+        if (!ta_host.modules[id].loaded) { mod_id = id; break; }
+    }
+    if (!mod_id) return -(int32_t)TA_TINYSCRIPT_LIMIT;
+    if (literal_base == 0) {
+        uint32_t data_length = 0;
+        if (!ta_wasm_relocate_literals(module, length, TA_LINKED_BASE, TA_LINKED_BASE, &data_length))
+            return -(int32_t)TA_TINYSCRIPT_INVALID;
+        ta_tinyscript_status bstat = ta_linked_alloc_base(ta_host.executor, data_length, &literal_base);
+        if (bstat != TA_TINYSCRIPT_OK) return -(int32_t)bstat;
+        if (literal_base != TA_LINKED_BASE &&
+            !ta_wasm_relocate_literals(module, length, TA_LINKED_BASE, literal_base, NULL))
+            return -(int32_t)TA_TINYSCRIPT_INVALID;
+    }
     ta_tinyscript_buffer image;
     ta_tinyscript_status status;
     uint8_t *image_buf = NULL;
+    size_t image_cap = 0;
     for (size_t size = (size_t)length + 4096;; size *= 2) {
         image_buf = ta_host_allocate(NULL, size, 8);
         uint8_t *scratch = ta_host_allocate(NULL, size, 8);
@@ -336,32 +379,55 @@ __attribute__((export_name("ta_wasm_host_load_module"))) int32_t ta_wasm_host_lo
         ta_tinyscript_runtime_image_request conversion = {{module, length}, {scratch, size, 0}, 0};
         status = ta_tinyscript_runtime_image(&conversion, &image);
         ta_host_release(NULL, scratch, size);
+        image_cap = size;
         if (status != TA_TINYSCRIPT_LIMIT || size > (size_t)length * 64) break;
         ta_host_release(NULL, image_buf, size);
     }
-    if (status != TA_TINYSCRIPT_OK) return -(int32_t)status;
+    if (status != TA_TINYSCRIPT_OK) {
+        ta_host_release(NULL, image_buf, image_cap);
+        return -(int32_t)status;
+    }
     const ta_tinyscript_module *inst_mod = NULL, *code_mod = NULL;
     status = ta_linked_register_aot(ta_host.executor, (ta_bytes){image.data, image.length},
                                     literal_base, &inst_mod, &code_mod);
-    if (status != TA_TINYSCRIPT_OK) return -(int32_t)status;
-    uint32_t mod_id = ta_host.module_count++;
+    if (status != TA_TINYSCRIPT_OK) {
+        ta_host_release(NULL, image_buf, image_cap);
+        return -(int32_t)status;
+    }
+    if (mod_id >= ta_host.module_count) ta_host.module_count = mod_id + 1;
     ta_host_module *m = &ta_host.modules[mod_id];
     memset(m, 0, sizeof *m);
+    m->loaded = true;
+    m->literal_base = literal_base;
     m->code = code_mod;
     m->runtime_mod = inst_mod;
     m->image = image_buf;
+    m->image_bytes = image_cap;
     size_t gcount = code_mod->mutable_globals ? code_mod->mutable_globals : 1;
-    m->globals = ta_host_allocate(NULL, sizeof(ta_binary64) * gcount, 8);
-    if (!m->globals) return -(int32_t)TA_TINYSCRIPT_LIMIT;
-    memset(m->globals, 0, sizeof(ta_binary64) * gcount);
+    m->globals_bytes = sizeof(ta_binary64) * gcount;
+    m->globals = ta_host_allocate(NULL, m->globals_bytes, 8);
+    if (!m->globals) {
+        m->loaded = false;
+        return -(int32_t)TA_TINYSCRIPT_LIMIT;
+    }
+    memset(m->globals, 0, m->globals_bytes);
     ta_host_fill_slots(m, code_mod);
     m->shadow_global = ta_host_shadow_global((ta_bytes){module, length});
     if (m->shadow_global) {
         m->shadow_base = ta_host_allocate(NULL, TA_HOST_SECONDARY_SHADOW_BYTES, 8);
         m->shadow_bytes = TA_HOST_SECONDARY_SHADOW_BYTES;
-        if (!m->shadow_base) return -(int32_t)TA_TINYSCRIPT_LIMIT;
+        if (!m->shadow_base) {
+            m->loaded = false;
+            return -(int32_t)TA_TINYSCRIPT_LIMIT;
+        }
     }
     return (int32_t)mod_id;
+}
+
+__attribute__((export_name("ta_wasm_host_module_base"))) uint32_t ta_wasm_host_module_base(uint32_t mod_id)
+{
+    if (mod_id >= TA_HOST_MAX_MODULES || !ta_host.modules[mod_id].loaded) return 0;
+    return ta_host.modules[mod_id].literal_base;
 }
 
 /* Where the module's tinyscript.globals and tinyscript.call go: entries of this instance's function
@@ -412,7 +478,7 @@ __attribute__((export_name("ta_wasm_host_globals_slot"))) uint32_t ta_wasm_host_
 
 __attribute__((export_name("ta_wasm_host_bind_module"))) uint32_t ta_wasm_host_bind_module(uint32_t mod_id)
 {
-    if (mod_id >= ta_host.module_count) return TA_TINYSCRIPT_INVALID;
+    if (mod_id >= TA_HOST_MAX_MODULES || !ta_host.modules[mod_id].loaded) return TA_TINYSCRIPT_INVALID;
     ta_host_module *m = &ta_host.modules[mod_id];
     const ta_tinyscript_program *module = m->code;
     if (!m->globals) return TA_TINYSCRIPT_INVALID;
@@ -421,7 +487,8 @@ __attribute__((export_name("ta_wasm_host_bind_module"))) uint32_t ta_wasm_host_b
     give(m->globals);
     m->call = ta_host_call_placeholders[mod_id];
     if (module->table_count && module->tables[0].length) {
-        m->function_slots = ta_host_allocate(NULL, sizeof(uint32_t) * module->function_count, 8);
+        m->function_slots_bytes = sizeof(uint32_t) * module->function_count;
+        m->function_slots = ta_host_allocate(NULL, m->function_slots_bytes, 8);
         if (!m->function_slots) return TA_TINYSCRIPT_LIMIT;
         for (uint32_t f = 0; f < module->function_count; ++f) m->function_slots[f] = TA_HOST_NO_SLOT;
         const ta_funcref_table *table = &module->tables[0];
@@ -459,10 +526,13 @@ static void ta_host_collect_paused(ta_tinyscript_engine *state)
  * False when the stack is full. */
 static bool ta_host_push_globals(ta_tinyscript_engine *state)
 {
+    for (uint32_t p = 0; p < TA_HOST_MAX_PINS; ++p) {
+        if (ta_host.pin_used[p] && !ta_push_slot(state, ta_host.pins[p])) return false;
+    }
     for (uint32_t id = 0; id < ta_host.module_count; ++id) {
         const ta_host_module *m = &ta_host.modules[id];
+        if (!m->loaded || !m->code || !m->globals) continue;
         const ta_tinyscript_program *module = m->code;
-        if (!module || !m->globals) continue;
         for (uint32_t g = 0; g < module->global_count; ++g) {
             const ta_global *global = &module->globals[g];
             /* The shadow pointer and the globals' address are the module's own, not values. */
@@ -499,9 +569,49 @@ static void ta_host_shadow_reset(ta_tinyscript_engine *state)
     (void)state;
     for (uint32_t id = 0; id < ta_host.module_count; ++id) {
         const ta_host_module *m = &ta_host.modules[id];
-        if (m->shadow_global && m->globals && m->shadow_base)
+        if (m->loaded && m->shadow_global && m->globals && m->shadow_base)
             *ta_host_shadow_slot_for(m) = (uint32_t)(uintptr_t)m->shadow_base;
     }
+}
+
+/* Unload a lazily loaded module (mod_id > 0), freeing its slot, globals, shadow stack, and
+ * unpinning its linked instance so GC can reclaim its literal_base range once unreferenced. */
+__attribute__((export_name("ta_wasm_host_unload_module"))) uint32_t ta_wasm_host_unload_module(uint32_t mod_id)
+{
+    if (mod_id == 0 || mod_id >= TA_HOST_MAX_MODULES || !ta_host.modules[mod_id].loaded)
+        return TA_TINYSCRIPT_INVALID;
+    if (ta_host.external_depth > 0 && ta_host.active == mod_id) return TA_TINYSCRIPT_INVALID;
+    ta_tinyscript_engine *state = ta_host_state();
+    if (ta_host.active == mod_id) {
+        ta_host.active = 0;
+        state->module = ta_host.modules[0].runtime_mod;
+    }
+    ta_host_module *m = &ta_host.modules[mod_id];
+    ta_linked_unpin_aot(state, m->runtime_mod);
+    if (m->globals) ta_host_release(NULL, m->globals, m->globals_bytes);
+    if (m->shadow_base) ta_host_release(NULL, m->shadow_base, m->shadow_bytes);
+    if (m->function_slots) ta_host_release(NULL, m->function_slots, m->function_slots_bytes);
+    if (m->image) ta_host_release(NULL, m->image, m->image_bytes);
+    memset(m, 0, sizeof *m);
+    /* Run GC between calls to drop and reclaim the linked entry & literal_base range if unreferenced. */
+    ta_clear_frames(state);
+    state->hot.value_count = 0;
+    if (ta_host_push_globals(state)) ta_host_collect_paused(state);
+    state->hot.value_count = 0;
+    ta_linked_reclaim_aot(state);
+    ta_host_enter(state);
+    return TA_TINYSCRIPT_OK;
+}
+
+__attribute__((export_name("ta_wasm_host_gc"))) void ta_wasm_host_gc(void)
+{
+    ta_tinyscript_engine *state = ta_host_state();
+    ta_clear_frames(state);
+    state->hot.value_count = 0;
+    if (ta_host_push_globals(state)) ta_host_collect_paused(state);
+    state->hot.value_count = 0;
+    ta_linked_reclaim_aot(state);
+    ta_host_enter(state);
 }
 
 /* Collects at an intrinsic's entry, its operands on the run loop's stack, once the heap has grown to
@@ -522,7 +632,7 @@ static __attribute__((noinline, cold)) void ta_host_poll_collect(ta_tinyscript_e
      * shadow stack words onto the value stack as additional roots. */
     for (uint32_t id = 0; id < ta_host.module_count; ++id) {
         const ta_host_module *m = &ta_host.modules[id];
-        if (!m->shadow_global || !m->globals || !m->shadow_base) continue;
+        if (!m->loaded || !m->shadow_global || !m->globals || !m->shadow_base) continue;
         uintptr_t base = (uintptr_t)m->shadow_base, top = *ta_host_shadow_slot_for(m);
         if (top < base || top > base + m->shadow_bytes) continue;
         size_t n = (top - base) / 8;
@@ -563,7 +673,7 @@ __attribute__((export_name("ta_wasm_host_stress"))) void ta_wasm_host_stress(uin
 /* Ready for the engine's call of an export on module mod_id: the run before it left nothing behind. */
 __attribute__((export_name("ta_wasm_host_enter_module"))) void ta_wasm_host_enter_module(uint32_t mod_id)
 {
-    if (mod_id >= ta_host.module_count) ta_host_trap(TA_TINYSCRIPT_INVALID);
+    if (mod_id >= TA_HOST_MAX_MODULES || !ta_host.modules[mod_id].loaded) ta_host_trap(TA_TINYSCRIPT_INVALID);
     ta_tinyscript_engine *state = ta_host_state();
     ta_host.active = mod_id;
     state->module = ta_host.modules[mod_id].runtime_mod;
@@ -578,6 +688,51 @@ __attribute__((export_name("ta_wasm_host_enter_module"))) void ta_wasm_host_ente
 __attribute__((export_name("ta_wasm_host_enter"))) void ta_wasm_host_enter(void)
 {
     ta_wasm_host_enter_module(0);
+}
+
+/* Save current host/executor call frame so a nested module export (e.g. tinyscript.start during
+ * a synchronous tinyscript:host request("module.load", ...)) can run safely on mod_id. */
+__attribute__((export_name("ta_wasm_host_begin_nested"))) uint32_t ta_wasm_host_begin_nested(uint32_t mod_id)
+{
+    if (mod_id >= TA_HOST_MAX_MODULES || !ta_host.modules[mod_id].loaded || ta_host.nested_depth >= 8)
+        return TA_TINYSCRIPT_INVALID;
+    ta_tinyscript_engine *state = ta_host_state();
+    ta_frame *frame = ta_push_frame(state, ta_host.frame.frame_width);
+    if (!frame) return TA_TINYSCRIPT_LIMIT;
+    uint32_t d = ta_host.nested_depth++;
+    ta_host.nested[d].home = ta_host.home;
+    ta_host.nested[d].base = ta_host.base;
+    ta_host.nested[d].stack = ta_host.stack;
+    ta_host.nested[d].active = ta_host.active;
+    ta_host.nested[d].module = state->module;
+    ta_host.nested[d].status = state->hot.status;
+    *frame = (ta_frame){.function = &ta_host.frame, .position = TA_HOST_RETURNED, .value_base = state->hot.value_count,
+                        .locals = frame->locals, .segment_end = frame->segment_end};
+    ta_host.home = state->frame_count - 1;
+    ta_host.base = state->hot.value_count;
+    ta_host.stack = ta_wasm_stack_pointer();
+    ta_host.active = mod_id;
+    state->module = ta_host.modules[mod_id].runtime_mod;
+    state->hot.status = TA_TINYSCRIPT_YIELD;
+    const ta_host_module *m = &ta_host.modules[mod_id];
+    if (m->shadow_global && m->globals && m->shadow_base)
+        *ta_host_shadow_slot_for(m) = (uint32_t)(uintptr_t)m->shadow_base;
+    return TA_TINYSCRIPT_OK;
+}
+
+__attribute__((export_name("ta_wasm_host_end_nested"))) void ta_wasm_host_end_nested(void)
+{
+    if (!ta_host.nested_depth) return;
+    ta_tinyscript_engine *state = ta_host_state();
+    uint32_t d = --ta_host.nested_depth;
+    ta_cut_frames(state, ta_host.home);
+    state->hot.value_count = ta_host.base;
+    ta_host.home = ta_host.nested[d].home;
+    ta_host.base = ta_host.nested[d].base;
+    ta_host.stack = ta_host.nested[d].stack;
+    ta_host.active = ta_host.nested[d].active;
+    state->module = ta_host.nested[d].module;
+    state->hot.status = ta_host.nested[d].status;
 }
 
 /* -- Intrinsics ----------------------------------------------------------------------------------- */
@@ -837,7 +992,7 @@ static bool ta_host_external_call(ta_tinyscript_engine *state, uint32_t function
 static bool ta_host_external_linked_call(ta_tinyscript_engine *state, const ta_tinyscript_module *instance_module, uint32_t function)
 {
     for (uint32_t id = 1; id < ta_host.module_count; ++id) {
-        if (ta_host.modules[id].runtime_mod == instance_module)
+        if (ta_host.modules[id].loaded && ta_host.modules[id].runtime_mod == instance_module)
             return ta_host_external_call_in(state, id, function);
     }
     return false;
@@ -870,6 +1025,27 @@ static ta_binary64 ta_host_interpret(const ta_host_call *call)
 __attribute__((export_name("ta_wasm_host_keep"))) void ta_wasm_host_keep(int64_t bits)
 {
     ta_host_state()->slots[0].bits = (uint64_t)bits;
+}
+
+/* Pin a host-held JS value handle across GC cycles until ta_wasm_host_unpin(pin_id). */
+__attribute__((export_name("ta_wasm_host_pin"))) int32_t ta_wasm_host_pin(int64_t bits)
+{
+    for (uint32_t p = 0; p < TA_HOST_MAX_PINS; ++p) {
+        if (!ta_host.pin_used[p]) {
+            ta_host.pin_used[p] = true;
+            ta_host.pins[p].bits = (uint64_t)bits;
+            return (int32_t)p;
+        }
+    }
+    return -1;
+}
+
+__attribute__((export_name("ta_wasm_host_unpin"))) void ta_wasm_host_unpin(int32_t pin_id)
+{
+    if (pin_id >= 0 && (uint32_t)pin_id < TA_HOST_MAX_PINS) {
+        ta_host.pin_used[pin_id] = false;
+        ta_host.pins[pin_id].bits = 0;
+    }
 }
 
 /* After an export's call returned to the host: the promise jobs it queued, run as the run loop runs

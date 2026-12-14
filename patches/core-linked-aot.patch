@@ -1,17 +1,22 @@
---- a/src/runtime.h	2026-12-10 17:38:27.000000000 +0000
-+++ b/src/runtime.h	2026-12-14 01:26:04.093000000 +0000
-@@ -263,6 +263,10 @@
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -263,6 +263,15 @@
   * compile cache or a bundle this build does not make so; LIMIT without room. */
  typedef struct { const ta_tinyscript_module *module; uint32_t base; } ta_linked_restored;
  ta_tinyscript_status ta_linked_restore(ta_tinyscript_executor *state, const ta_linked_bundle *bundle, ta_linked_restored *restored);
 +/* Register an AOT-compiled linked module into the session's shared realm at literal_base. */
++ta_tinyscript_status ta_linked_alloc_base(ta_tinyscript_executor *state, uint32_t data_length, uint32_t *out_base);
 +ta_tinyscript_status ta_linked_register_aot(ta_tinyscript_executor *state, ta_bytes image, uint32_t literal_base,
 +                                            const ta_tinyscript_module **out_instance,
 +                                            const ta_tinyscript_module **out_code);
++void ta_linked_unpin_aot(ta_tinyscript_executor *state, const ta_tinyscript_module *instance_module);
++void ta_linked_reclaim_aot(ta_tinyscript_executor *state);
++bool ta_wasm_relocate_literals(uint8_t *module, size_t length, uint32_t old_base, uint32_t new_base,
++                               uint32_t *out_data_length);
  /* A session with guest realms runs on an engine whose compile cache is open, as ta_guest_realm_open
   * leaves it: OK once it is, INVALID for an engine without one, LIMIT without room. */
  ta_tinyscript_status ta_linked_ready(ta_tinyscript_executor *state);
-@@ -502,6 +506,7 @@
+@@ -502,6 +511,7 @@
       * on the value stack's top, or it failed as an intrinsic does (pending_error, or a status other
       * than YIELD). A construct or a Proxy trap's call never asks. */
      bool (*external_call)(ta_tinyscript_executor *state, uint32_t function);
@@ -19,27 +24,110 @@
      /* A host's drain takes no further promise job once the heap's used bytes reach this, and ends
       * with the jobs queued, so that the host collects before the next (0: no limit). Set after a
       * realm opens; the wasm-host runtime's, which collects between its calls and at an intrinsic's
---- a/src/linked.c	2026-12-10 17:38:27.000000000 +0000
-+++ b/src/linked.c	2026-12-14 01:26:04.183000000 +0000
-@@ -539,6 +539,14 @@
-     values[base + 2 + width] = new_target;
-     values[base + 3 + width] = (ta_binary64){.number = count};
-     state->hot.value_count = base + width + 4u;
-+    if (__builtin_expect(state->external_linked_call != NULL, 0) && !site->construct && instance &&
-+        state->external_linked_call(state, &instance->module, (uint32_t)(fn - code->functions))) {
-+        if (state->hot.pending_error || state->hot.status != TA_TINYSCRIPT_YIELD) return false;
-+        if (state->hot.value_count <= base) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
-+        ta_binary64 result = state->hot.values[state->hot.value_count - 1];
-+        state->hot.value_count = base;
-+        return ta_push_slot(state, result) && (!site->truth_result || ta_boolean_result(state));
+--- a/src/linked.c
++++ b/src/linked.c
+@@ -120,6 +120,7 @@
+     uint16_t guest_realm; /* The guest realm its code runs in (p4-realms): its calls switch to it. */
+     uint32_t session_links; /* During a collection: how many of the running session's links name it. */
+     bool seen; /* Found by the running session's last collection. */
++    bool pinned; /* Pinned by an external AOT host module until unloaded. */
+ };
+ 
+ /* One compiled source: its block holds this header, the key, the image and the prepared module. */
+@@ -530,15 +531,51 @@
+         if (!ta_array_from_arguments(state, (ta_native_arguments){window + 2 + width, count - width}, false)) return false;
+         state->call_overflow = (uint32_t)ta_pop_slot(state).bits; /* Nothing runs before its prologue takes it. */
+     } else if (count > width) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+-    if (base + width + 4u > TA_VALUE_DEPTH) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+-    /* The window becomes the callee's generic entry's: each value moves down or stays. */
+-    ta_binary64 *values = state->hot.values;
+-    values[base] = receiver;
+-    for (uint32_t i = 0; i < width; ++i) values[base + 1 + i] = i < count ? window[2 + i] : ta_pack_value(TA_VOID, 0);
+-    values[base + 1 + width] = callee;
+-    values[base + 2 + width] = new_target;
+-    values[base + 3 + width] = (ta_binary64){.number = count};
+-    state->hot.value_count = base + width + 4u;
++    if (__builtin_expect(state->external_linked_call != NULL, 0) && instance) {
++        uint32_t call_base = site->construct ? base + 1u : base;
++        if (call_base + width + 4u > TA_VALUE_DEPTH) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
++        ta_binary64 *values = state->hot.values;
++        if (site->construct) {
++            /* Keep receiver rooted at values[base] while the call window sits above it. */
++            values[base] = receiver;
++            values[call_base] = receiver;
++            for (uint32_t i = 0; i < width; ++i) values[call_base + 1 + i] = i < count ? window[2 + i] : ta_pack_value(TA_VOID, 0);
++            values[call_base + 1 + width] = callee;
++            values[call_base + 2 + width] = new_target;
++            values[call_base + 3 + width] = (ta_binary64){.number = count};
++            state->hot.value_count = call_base + width + 4u;
++        } else {
++            values[base] = receiver;
++            for (uint32_t i = 0; i < width; ++i) values[base + 1 + i] = i < count ? window[2 + i] : ta_pack_value(TA_VOID, 0);
++            values[base + 1 + width] = callee;
++            values[base + 2 + width] = new_target;
++            values[base + 3 + width] = (ta_binary64){.number = count};
++            state->hot.value_count = base + width + 4u;
++        }
++        if (state->external_linked_call(state, &instance->module, (uint32_t)(fn - code->functions))) {
++            if (state->hot.pending_error || state->hot.status != TA_TINYSCRIPT_YIELD) return false;
++            if (state->hot.value_count <= call_base) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
++            ta_binary64 result = state->hot.values[state->hot.value_count - 1];
++            if (site->construct && !ta_object_type(ta_tag_kind(result.bits))) result = state->hot.values[base];
++            state->hot.value_count = base;
++            return ta_push_slot(state, result) && (!site->truth_result || ta_boolean_result(state));
++        }
++        /* Restore standard layout if external_linked_call declined (e.g. non-AOT linked module). */
++        if (site->construct) {
++            for (uint32_t i = 0; i < width + 4u; ++i) values[base + i] = values[call_base + i];
++            state->hot.value_count = base + width + 4u;
++        }
++    } else {
++        if (base + width + 4u > TA_VALUE_DEPTH) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
++        /* The window becomes the callee's generic entry's: each value moves down or stays. */
++        ta_binary64 *values = state->hot.values;
++        values[base] = receiver;
++        for (uint32_t i = 0; i < width; ++i) values[base + 1 + i] = i < count ? window[2 + i] : ta_pack_value(TA_VOID, 0);
++        values[base + 1 + width] = callee;
++        values[base + 2 + width] = new_target;
++        values[base + 3 + width] = (ta_binary64){.number = count};
++        state->hot.value_count = base + width + 4u;
 +    }
      ta_frame *bridge = ta_push_bridge(state, base, callee);
      if (!bridge) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
      bridge->truth_result = site->truth_result;
-@@ -1934,6 +1942,65 @@
+@@ -1774,6 +1811,9 @@
+         ++unseen;
+     }
+     ta_linked_mark_module(state->module, &unseen);
++    for (uint32_t i = 0; unseen && i < cache->link_count; ++i)
++        if (cache->links[i].session == session && cache->links[i].instance->pinned)
++            ta_linked_keep(cache->links[i].instance, &unseen);
+     for (uint32_t i = 0; unseen && i < state->frame_count; ++i)
+         if (ta_frame_at(state, i)->function == &ta_bridge_function)
+             ta_linked_mark_module((const ta_tinyscript_module *)(uintptr_t)ta_frame_at(state, i)->locals[0].bits, &unseen);
+@@ -1934,6 +1974,108 @@
      return ta_linked_open(state) ? TA_TINYSCRIPT_OK : TA_TINYSCRIPT_LIMIT;
  }
  
++ta_tinyscript_status ta_linked_alloc_base(ta_tinyscript_executor *state, uint32_t data_length, uint32_t *out_base)
++{
++    ta_tinyscript_status status = ta_linked_ready(state);
++    if (status != TA_TINYSCRIPT_OK) return status;
++    ta_linked_cache *cache = state->linked;
++    uint32_t need = ((data_length + 7u) & ~7u) + (data_length ? 0u : 8u);
++    uint32_t candidate = TA_LINKED_BASE;
++    for (uint32_t i = 0; i < cache->range_count; ++i) {
++        uint32_t r_base = cache->ranges[i].base;
++        uint32_t r_len = cache->ranges[i].length;
++        uint32_t r_end = r_base + ((r_len + 7u) & ~7u) + (r_len ? 0u : 8u);
++        if (candidate <= r_base && r_base - candidate >= need) break;
++        if (candidate < r_end) candidate = r_end;
++    }
++    if (candidate >= TA_LINKED_RANGE_END || need > TA_LINKED_RANGE_END - candidate) return TA_TINYSCRIPT_LIMIT;
++    if (out_base) *out_base = candidate;
++    return TA_TINYSCRIPT_OK;
++}
++
 +ta_tinyscript_status ta_linked_register_aot(ta_tinyscript_executor *state, ta_bytes image_bytes, uint32_t literal_base,
 +                                            const ta_tinyscript_module **out_instance,
 +                                            const ta_tinyscript_module **out_code)
@@ -94,11 +182,286 @@
 +    if (!entry) return TA_TINYSCRIPT_LIMIT;
 +    ta_linked_instance *instance = ta_linked_instance_for(state, entry);
 +    if (!instance) return TA_TINYSCRIPT_LIMIT;
++    instance->pinned = true;
 +    if (out_instance) *out_instance = &instance->module;
 +    if (out_code) *out_code = entry->module;
 +    return TA_TINYSCRIPT_OK;
 +}
 +
++void ta_linked_unpin_aot(ta_tinyscript_executor *state, const ta_tinyscript_module *instance_module)
++{
++    if (!state || !state->linked || !instance_module || !instance_module->linked) return;
++    ta_linked_instance *instance = (ta_linked_instance *)(uintptr_t)instance_module;
++    instance->pinned = false;
++}
++
++void ta_linked_reclaim_aot(ta_tinyscript_executor *state)
++{
++    if (!state || !state->linked) return;
++    ta_linked_cache *cache = state->linked;
++    for (ta_linked_entry **at = &cache->entries; *at;) {
++        ta_linked_entry *entry = *at;
++        if (!entry->instances && entry->key.length == 0 && entry->serial > cache->kept) {
++            *at = entry->next;
++            cache->bytes -= entry->bytes;
++            ta_linked_evict(state, entry);
++        } else {
++            at = &entry->next;
++        }
++    }
++}
++
  ta_linked_mark ta_linked_reload_begin(ta_tinyscript_executor *state)
  {
      ta_linked_cache *cache = state->linked;
+--- a/src/wasm.c
++++ b/src/wasm.c
+@@ -1903,3 +1903,248 @@
+     output->length = ta_counted(&counted);
+     return TA_TINYSCRIPT_LIMIT;
+ }
++
++/* -- In-place literal_base relocation for AOT linked WASM modules ----------------------------- */
++
++static void ta_patch_unsigned_leb(uint8_t *dst, size_t width, uint32_t value)
++{
++    for (size_t i = 0; i < width; ++i) {
++        dst[i] = (uint8_t)((value & 127u) | (i + 1 < width ? 128u : 0u));
++        value >>= 7;
++    }
++}
++
++static void ta_patch_signed_leb32(uint8_t *dst, size_t width, int32_t value)
++{
++    for (size_t i = 0; i < width; ++i) {
++        dst[i] = (uint8_t)((value & 127) | (i + 1 < width ? 128 : 0));
++        value >>= 7;
++    }
++}
++
++static void ta_patch_signed_leb64(uint8_t *dst, size_t width, int64_t value)
++{
++    for (size_t i = 0; i < width; ++i) {
++        dst[i] = (uint8_t)((value & 127) | (i + 1 < width ? 128 : 0));
++        value >>= 7;
++    }
++}
++
++static bool ta_relocate_expr(uint8_t *base_ptr, ta_input *input, size_t end,
++                             uint32_t old_base, uint32_t old_end, uint32_t delta)
++{
++    while (input->position < end && !input->failed) {
++        uint8_t opcode = ta_byte(input);
++        if (ta_instructions[opcode].name == NULL) return false;
++        switch (ta_instructions[opcode].operand) {
++            case TA_LABELS: {
++                uint32_t count = ta_unsigned(input);
++                for (uint32_t i = 0; i <= count && !input->failed; ++i) (void)ta_unsigned(input);
++                break;
++            }
++            case TA_INDIRECT:
++                (void)ta_unsigned(input);
++                (void)ta_unsigned(input);
++                break;
++            case TA_INDEX:
++                (void)ta_unsigned(input);
++                break;
++            case TA_SIGNED: {
++                size_t imm_start = input->position;
++                int32_t val = ta_signed(input);
++                size_t imm_width = input->position - imm_start;
++                if (!input->failed && (uint32_t)val >= old_base && (uint32_t)val < old_end) {
++                    ta_patch_signed_leb32(base_ptr + imm_start, imm_width, (int32_t)((uint32_t)val + delta));
++                }
++                break;
++            }
++            case TA_SIGNED64: {
++                size_t imm_start = input->position;
++                uint64_t bits = ta_signed64(input);
++                size_t imm_width = input->position - imm_start;
++                if (!input->failed && ta_tag_kind(bits) == TA_STRING) {
++                    uint32_t payload = (uint32_t)bits;
++                    if (payload >= old_base && payload < old_end) {
++                        uint64_t moved = (bits & UINT64_C(0xffffffff00000000)) | (uint64_t)(payload + delta);
++                        ta_patch_signed_leb64(base_ptr + imm_start, imm_width, (int64_t)moved);
++                    }
++                }
++                break;
++            }
++            case TA_SINGLE:
++                input->position += 4;
++                if (input->position > end) input->failed = true;
++                break;
++            case TA_DOUBLE:
++                input->position += 8;
++                if (input->position > end) input->failed = true;
++                break;
++            case TA_BLOCK:
++                (void)ta_byte(input);
++                break;
++            case TA_HANDLERS: {
++                (void)ta_byte(input);
++                uint32_t hcount = ta_unsigned(input);
++                for (uint32_t i = 0; i < hcount && !input->failed; ++i) {
++                    uint8_t kind = ta_byte(input);
++                    if (kind == 0 || kind == 1) (void)ta_unsigned(input);
++                    (void)ta_unsigned(input);
++                }
++                break;
++            }
++            case TA_MEMORY:
++                (void)ta_unsigned(input);
++                (void)ta_unsigned(input);
++                break;
++            default:
++                break;
++        }
++    }
++    return !input->failed && input->position == end;
++}
++
++bool ta_wasm_relocate_literals(uint8_t *module, size_t length, uint32_t old_base, uint32_t new_base,
++                               uint32_t *out_data_length)
++{
++    if (!module || length < 8) return false;
++    uint32_t data_length = 0;
++    bool found_data = false;
++    ta_input scan = {{module, length}, 8, false};
++    while (scan.position < length && !scan.failed) {
++        uint8_t kind = ta_byte(&scan);
++        uint32_t size = ta_unsigned(&scan);
++        if (scan.failed || size > length - scan.position) return false;
++        size_t end = scan.position + size;
++        if (kind == 0) {
++            ta_bytes name = ta_read_name(&scan);
++            if (!scan.failed && ta_equal(name, ta_text("tinyscript.data"))) {
++                if (ta_byte(&scan) != 1) return false;
++                (void)ta_byte(&scan); /* flags */
++                if (scan.failed || scan.position > end) return false;
++                data_length = (uint32_t)(end - scan.position);
++                found_data = true;
++            }
++        }
++        scan.position = end;
++    }
++    if (scan.failed) return false;
++    if (out_data_length) *out_data_length = data_length;
++    if (!found_data || data_length == 0 || old_base == new_base) return true;
++    uint32_t old_end = old_base + data_length;
++    uint32_t delta = new_base - old_base;
++
++    ta_input input = {{module, length}, 8, false};
++    while (input.position < length && !input.failed) {
++        uint8_t kind = ta_byte(&input);
++        uint32_t size = ta_unsigned(&input);
++        if (input.failed || size > length - input.position) return false;
++        size_t sec_end = input.position + size;
++        if (kind == 6) {
++            /* Global section: relocate init expressions. */
++            uint32_t gcount = ta_unsigned(&input);
++            for (uint32_t g = 0; g < gcount && !input.failed; ++g) {
++                (void)ta_byte(&input); /* type */
++                (void)ta_byte(&input); /* mutability */
++                while (input.position < sec_end && !input.failed) {
++                    uint8_t op = ta_byte(&input);
++                    if (op == TA_OP_END) break;
++                    if (op == TA_OP_I32_CONST) {
++                        size_t s = input.position;
++                        int32_t v = ta_signed(&input);
++                        if (!input.failed && (uint32_t)v >= old_base && (uint32_t)v < old_end)
++                            ta_patch_signed_leb32(module + s, input.position - s, (int32_t)((uint32_t)v + delta));
++                    } else if (op == TA_OP_I64_CONST) {
++                        size_t s = input.position;
++                        uint64_t b = ta_signed64(&input);
++                        if (!input.failed && ta_tag_kind(b) == TA_STRING && (uint32_t)b >= old_base && (uint32_t)b < old_end) {
++                            uint64_t moved = (b & UINT64_C(0xffffffff00000000)) | (uint64_t)((uint32_t)b + delta);
++                            ta_patch_signed_leb64(module + s, input.position - s, (int64_t)moved);
++                        }
++                    } else if (op == TA_OP_F64_CONST) {
++                        input.position += 8;
++                    } else if (op == TA_OP_F32_CONST) {
++                        input.position += 4;
++                    } else if (op == TA_OP_GLOBAL_GET) {
++                        (void)ta_unsigned(&input);
++                    } else {
++                        return false;
++                    }
++                }
++            }
++        } else if (kind == 10) {
++            /* Code section: relocate i32.const and TA_STRING i64.const in function bodies. */
++            uint32_t fcount = ta_unsigned(&input);
++            for (uint32_t f = 0; f < fcount && !input.failed; ++f) {
++                uint32_t body_size = ta_unsigned(&input);
++                if (input.failed || body_size > sec_end - input.position) return false;
++                size_t body_end = input.position + body_size;
++                uint32_t runs = ta_unsigned(&input);
++                for (uint32_t r = 0; r < runs && !input.failed; ++r) {
++                    (void)ta_unsigned(&input);
++                    (void)ta_byte(&input);
++                }
++                if (!ta_relocate_expr(module, &input, body_end, old_base, old_end, delta)) return false;
++            }
++        } else if (kind == 0) {
++            ta_bytes name = ta_read_name(&input);
++            if (!input.failed && ta_equal(name, ta_text("tinyscript.layouts"))) {
++                if (ta_byte(&input) != 1) return false;
++                uint32_t lcount = ta_unsigned(&input);
++                for (uint32_t l = 0; l < lcount && !input.failed; ++l) {
++                    uint32_t kcount = ta_unsigned(&input);
++                    for (uint32_t k = 0; k < kcount && !input.failed; ++k) {
++                        size_t s = input.position;
++                        uint32_t kname = ta_unsigned(&input);
++                        if (!input.failed && kname >= old_base && kname < old_end)
++                            ta_patch_unsigned_leb(module + s, input.position - s, kname + delta);
++                    }
++                }
++            } else if (!input.failed && ta_equal(name, ta_text("tinyscript.bc"))) {
++                if (ta_byte(&input) != 1) return false;
++                uint32_t ecount = ta_unsigned(&input);
++                for (uint32_t e = 0; e < ecount && !input.failed; ++e) {
++                    (void)ta_unsigned(&input); /* def_index */
++                    (void)ta_unsigned(&input); /* root_count */
++                    uint32_t const_count = ta_unsigned(&input);
++                    uint32_t op_count = ta_unsigned(&input);
++                    uint32_t arg_count = ta_unsigned(&input);
++                    uint32_t handler_count = ta_unsigned(&input);
++                    uint32_t pool_count = ta_unsigned(&input);
++                    (void)ta_unsigned(&input); /* suspended_width */
++                    (void)ta_unsigned(&input); /* dropped */
++                    uint32_t total_words = const_count + pool_count;
++                    if (input.failed || (size_t)total_words * 8u > sec_end - input.position) return false;
++                    for (uint32_t w = 0; w < total_words; ++w) {
++                        size_t s = input.position;
++                        uint64_t bits = ta_read_u64_le(&input);
++                        uint64_t moved = bits;
++                        if (ta_tag_kind(bits) == TA_STRING) {
++                            uint32_t payload = (uint32_t)bits;
++                            if (payload >= old_base && payload < old_end)
++                                moved = (bits & UINT64_C(0xffffffff00000000)) | (uint64_t)(payload + delta);
++                        } else if (ta_tag_kind(bits) == TA_NUMBER) {
++                            double d = ((ta_binary64){.bits = bits}).number;
++                            if (d >= (double)old_base && d < (double)old_end && (double)(uint32_t)d == d)
++                                moved = ((ta_binary64){.number = (double)((uint32_t)d + delta)}).bits;
++                        }
++                        if (moved != bits) {
++                            for (unsigned b = 0; b < 8; ++b) module[s + b] = (uint8_t)(moved >> (8 * b));
++                        }
++                    }
++                    size_t skip = (size_t)op_count * 8u + (size_t)arg_count;
++                    if (skip > sec_end - input.position) return false;
++                    input.position += skip;
++                    for (uint32_t h = 0; h < handler_count && !input.failed; ++h) {
++                        (void)ta_unsigned(&input);
++                        (void)ta_unsigned(&input);
++                        (void)ta_unsigned(&input);
++                        (void)ta_byte(&input);
++                        (void)ta_byte(&input);
++                    }
++                }
++            }
++        }
++        input.position = sec_end;
++    }
++    return !input.failed;
++}

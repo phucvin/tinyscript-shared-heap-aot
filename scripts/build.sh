@@ -140,11 +140,13 @@ if [ ! -x "$BUILD/compile-linked" ]; then
     "$ROOT/tools/compile-linked.c" -Wl,--start-group "$HOST_OUT/libcompiler.a" "$PREBUILT_RUNTIME_LIB" -Wl,--end-group -o "$BUILD/compile-linked"
 fi
 
-# 5. Compile the 3 demo --no-link AOT modules
+# 5. Compile the demo & test --no-link AOT modules (all lazy modules use --linked with auto-relocation)
 mkdir -p "$BUILD/mods"
-"$BUILD/compile-linked" "$ROOT/mods/app.ts" "$BUILD/mods/app.wasm" 0
-"$BUILD/compile-linked" "$ROOT/mods/math_plugin.ts" "$BUILD/mods/math_plugin.wasm" 0x60000000
-"$BUILD/compile-linked" "$ROOT/mods/formatter_plugin.ts" "$BUILD/mods/formatter_plugin.wasm" 0x60100000
+"$BUILD/compile-linked" --primary "$ROOT/mods/app.ts" -o "$BUILD/mods/app.wasm"
+"$BUILD/compile-linked" --primary "$ROOT/mods/guest_app.ts" -o "$BUILD/mods/guest_app.wasm"
+for mod in math_plugin formatter_plugin hardening_plugin dynamic_plugin async_plugin; do
+  "$BUILD/compile-linked" --linked "$ROOT/mods/${mod}.ts" -o "$BUILD/mods/${mod}.wasm"
+done
 
 echo "Build complete:"
 ls -lh "$BUILD/tinyscript-runtime-core.wasm" "$BUILD/compile-linked" "$BUILD/mods/"*.wasm

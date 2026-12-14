@@ -13,9 +13,9 @@ async function runScenario(stressInterval) {
   const stateHandle = host.boxExportResult(0, "createState", stateRaw);
   console.log("1. Module 0 created shared JS state handle:", stateRaw, "-> boxed:", `0x${stateHandle.toString(16)}`);
 
-  // 2. Lazily load Module 1 (math_plugin.wasm) on demand into the SAME live runtime & heap
-  const m1 = await host.loadLazyModule(`${BUILD_DIR}/mods/math_plugin.wasm`, 0x60000000);
-  console.log(`2. Lazily loaded Module 1 (id=${m1.modId}, ${m1.bytes} B, ${m1.loadMs.toFixed(2)} ms)`);
+  // 2. Lazily load Module 1 (math_plugin.wasm) on demand into the SAME live runtime & heap (auto literal_base)
+  const m1 = await host.loadLazyModule(`${BUILD_DIR}/mods/math_plugin.wasm`);
+  console.log(`2. Lazily loaded Module 1 (id=${m1.modId}, base=0x${m1.literalBase.toString(16)}, ${m1.bytes} B, ${m1.loadMs.toFixed(2)} ms)`);
 
   // Pass Module 0's live JS object handle directly to Module 1 (zero serialization)
   const closureRaw = host.callRaw(m1.modId, "enrichAndMakeMultiplier", stateHandle, 10, 5);
@@ -30,9 +30,10 @@ async function runScenario(stressInterval) {
   console.log(`4. Module 0 ran state.items.map(mod1Closure) -> sum=${sum} (expected 120), mod1 callCount=${callsAfterMap} (expected 4)`);
   if (sum !== 120 || callsAfterMap !== 4) throw new Error("Mismatch in step 4!");
 
-  // 4. Lazily load Module 2 (formatter_plugin.wasm) on demand into the SAME live runtime & heap
-  const m2 = await host.loadLazyModule(`${BUILD_DIR}/mods/formatter_plugin.wasm`, 0x60100000);
-  console.log(`5. Lazily loaded Module 2 (id=${m2.modId}, ${m2.bytes} B, ${m2.loadMs.toFixed(2)} ms)`);
+  // 4. Lazily load Module 2 (formatter_plugin.wasm) on demand (auto-relocated from 0x60000000!)
+  const m2 = await host.loadLazyModule(`${BUILD_DIR}/mods/formatter_plugin.wasm`);
+  console.log(`5. Lazily loaded Module 2 (id=${m2.modId}, base=0x${m2.literalBase.toString(16)}, ${m2.bytes} B, ${m2.loadMs.toFixed(2)} ms)`);
+  if (m2.literalBase === m1.literalBase) throw new Error("Expected auto-relocated literalBase for Module 2!");
 
   // Module 2 invokes Module 1's AOT WASM closure directly & combines strings from all 3 modules
   const fmtRaw = host.callRaw(m2.modId, "formatWithClosure", stateHandle, closureHandle);

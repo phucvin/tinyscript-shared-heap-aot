@@ -11,6 +11,15 @@ export function getCallCount(): number {
   return calls;
 }
 
+export function fib(n: number): number {
+  if (n <= 1) return n;
+  return fib(n - 1) + fib(n - 2);
+}
+
+export function fastAdd(a: number, b: number): number {
+  return a + b;
+}
+
 export class Counter {
   label: string;
   value: number;

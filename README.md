@@ -59,6 +59,7 @@ ZIG=/path/to/zig PREBUILT_RUNTIME_LIB=/path/to/libtinyscript-runtime.a make test
 ## Benchmarks & Module Sizes
 
 - [docs/benchmarks.md](docs/benchmarks.md) — WASM module sizes (raw & gzipped), `fib(40)` vs. Node.js V8 results, cross-module call boundary overhead, and why typed TinyScript AOT WASM beats V8 on numeric compute.
+- [docs/signals-benchmarks.md](docs/signals-benchmarks.md) — Push-pull hybrid signals (`lib02` / `app03` / `app04`) performance and memory benchmarks comparing TinyScript Shared-Heap AOT (in-module & cross-app) against Node.js V8.
 - [docs/wasm-size-anatomy.md](docs/wasm-size-anatomy.md) — Byte-level section breakdown of minimal (224–458 B) and realistic (14 KB) `--no-link` WASM modules, what each `tinyscript.*` custom section does, and size-reduction levers.
 
 ## Roadmap Status

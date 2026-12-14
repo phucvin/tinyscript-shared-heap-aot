@@ -167,3 +167,17 @@ export function getCartState(): string {
     coupon: sharedCoupon.peek(),
   });
 }
+
+export function benchCrossCartBatch(iters: number): number {
+  for (let i = 1; i <= iters; i++) {
+    const q = (i % 10) + 1;
+    const p = 20 + (i % 5) * 5;
+    const c = (i % 3) * 10;
+    batch(() => {
+      sharedQty.set(q);
+      sharedPrice.set(p);
+      sharedCoupon.set(c);
+    });
+  }
+  return sharedQty.peek() * sharedPrice.peek() - sharedCoupon.peek();
+}

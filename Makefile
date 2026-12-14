@@ -1,4 +1,4 @@
-.PHONY: build test bench clean distclean
+.PHONY: build test bench bench-signals clean distclean
 
 NODE ?= node
 DEBUG ?= 0
@@ -14,6 +14,9 @@ test: build
 
 bench: build
 	$(NODE) host/bench.mjs build 40 100000
+
+bench-signals: build
+	$(NODE) host/bench_signals.mjs build
 
 clean:
 	rm -rf build

@@ -155,6 +155,8 @@ done
 "$BUILD/compile-linked" --linked "${EXTRA_FLAGS[@]}" --module-name lib02 "$ROOT/mods/lib02.ts" -o "$BUILD/mods/lib02.wasm"
 "$BUILD/compile-linked" --linked "${EXTRA_FLAGS[@]}" --external lib02 "$ROOT/mods/app03.ts" -o "$BUILD/mods/app03.wasm"
 "$BUILD/compile-linked" --linked "${EXTRA_FLAGS[@]}" --external lib02 "$ROOT/mods/app04.ts" -o "$BUILD/mods/app04.wasm"
+{ cat "$ROOT/mods/lib02.ts"; echo ""; sed '/from "\.\/lib02"/d' "$ROOT/mods/bench_signals.ts"; } > "$BUILD/bench_signals_bundled.ts"
+"$BUILD/compile-linked" --linked "${EXTRA_FLAGS[@]}" "$BUILD/bench_signals_bundled.ts" -o "$BUILD/mods/bench_signals.wasm"
 
 echo "Build complete:"
 ls -lh "$BUILD/tinyscript-runtime-core.wasm" "$BUILD/compile-linked" "$BUILD/mods/"*.wasm
